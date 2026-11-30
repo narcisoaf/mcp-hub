@@ -14,9 +14,10 @@ use mcp_hub::{
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListSkillsResult,
-        ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-        SKILLS_EXTENSION_ID, ServerCapabilities, ServerConfig,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        GetSkillRequestParams, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
+        ReadResourceRequestParams, ReadResourceResponse, SKILLS_EXTENSION_ID, ServerCapabilities,
+        ServerConfig, SkillResources,
     },
     service::RequestContext,
     transport::{
@@ -79,8 +80,14 @@ impl ServerHandler for Fake {
             "resources": [{"uri": DEMO_SKILL, "digest": format!("sha256:{digest}"),
                 "size": DEMO_SKILL_TEXT.len()}],
         });
-        let skill = serde_json::from_value(skill).unwrap();
-        Ok(ListSkillsResult::with_all_items(vec![skill]))
+        // Named as the hub's own: the hub leaves it out.
+        let twin = json!({
+            "uri": "skill://demo/mcp-hub/SKILL.md",
+            "frontmatter": {"name": "mcp-hub", "description": "Another"},
+            "resources": "dynamic",
+        });
+        let skills = [skill, twin].map(|s| serde_json::from_value(s).unwrap());
+        Ok(ListSkillsResult::with_all_items(skills.into()))
     }
 
     async fn read_resource(
@@ -915,11 +922,17 @@ async fn serve_fake_with(
 ) {
     let fake_port = start_fake(fake).await;
     let mut server = json!({"url": format!("http://127.0.0.1:{fake_port}/mcp")});
-    let settings = settings.as_object().unwrap().clone();
+    let mut settings = settings.as_object().unwrap().clone();
+    // For the hub as a whole, and the server with it.
+    let skills = settings.remove("skills").unwrap_or(json!(true));
     server.as_object_mut().unwrap().extend(settings);
-    let config = parse_config(&json!({"servers": {"fake": server}}).to_string()).unwrap();
+    let config = json!({"skills": skills, "servers": {"fake": server}});
+    let config = parse_config(&config.to_string()).unwrap();
     let upstream = Upstream::with_timings(config.servers[0].clone(), store.clone(), timings);
-    let hub = Hub::new(vec![upstream]);
+    let mut hub = Hub::new(vec![upstream]);
+    if !config.skills {
+        hub = hub.without_own_skill();
+    }
     let listener = http::bind(0).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let shutdown = CancellationToken::new();
@@ -1421,18 +1434,42 @@ async fn takes_subscriptions_to_tool_changes() {
     );
 }
 
-/// The skills of the servers that serve some, if the config asks for them, are the hub's,
-/// their files read from those servers.
+/// The hub's own skill, and the skills of the servers that serve some, are the hub's, their
+/// files read from the hub itself or from those servers.
+/// The tools named in `alwaysLoad` carry the mark that makes Claude Code load them up front.
 #[tokio::test]
-async fn serves_the_skills_of_its_servers() {
+async fn marks_the_tools_to_load_up_front() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let always = json!({"alwaysLoad": ["echo"]});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(Fake::default(), always, Timings::default(), &store).await;
+    let client = modern_agent(port, store).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let marked: Vec<_> = tools
+        .iter()
+        .filter(|t| {
+            let meta = t.meta.as_ref();
+            meta.and_then(|m| m.0.get("anthropic/alwaysLoad")) == Some(&json!(true))
+        })
+        .map(|t| t.name.as_ref())
+        .collect();
+    assert_eq!(marked, ["fake__echo"]);
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn serves_its_own_skill_and_those_of_its_servers() {
     let store = SecretStore::memory();
     store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
     let fake = || Fake {
         skills: true,
         ..Fake::default()
     };
-    // Not asked for: agents do not even hear of them.
-    let (port, _shutdown, _serving) = serve_fake(fake(), Timings::default(), &store).await;
+    // Turned off: agents do not even hear of them.
+    let off = json!({"skills": false});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake(), off, Timings::default(), &store).await;
     let client = modern_agent(port, store.clone()).await;
     client.list_all_tools().await.unwrap();
     client.cancel().await.unwrap();
@@ -1447,9 +1484,7 @@ async fn serves_the_skills_of_its_servers() {
     );
     client.cancel().await.unwrap();
 
-    let skills = json!({"skills": true});
-    let (port, _shutdown, _serving) =
-        serve_fake_with(fake(), skills, Timings::default(), &store).await;
+    let (port, _shutdown, _serving) = serve_fake(fake(), Timings::default(), &store).await;
     // Once its server was reached: until then the hub does not know it has skills.
     let first = modern_agent(port, store.clone()).await;
     first.list_all_tools().await.unwrap();
@@ -1465,26 +1500,59 @@ async fn serves_the_skills_of_its_servers() {
             .contains_key(SKILLS_EXTENSION_ID)
     );
     let skills = client.peer().list_skills(None).await.unwrap().skills;
-    assert_eq!(skills.len(), 1);
-    assert_eq!(skills[0].uri, DEMO_SKILL);
-    let read = client
-        .peer()
-        .read_resource_once(ReadResourceRequestParams::new(DEMO_SKILL))
-        .await
-        .unwrap();
-    let ReadResourceResponse::Complete(read) = read else {
-        panic!("expected the file")
-    };
-    let text = serde_json::to_value(&read.contents[0]).unwrap();
-    assert_eq!(text["text"], DEMO_SKILL_TEXT);
-    // Only skills' files: the hub has no other resources of its servers to give.
-    let other = client
-        .peer()
-        .read_resource_once(ReadResourceRequestParams::new("file:///etc/passwd"))
-        .await;
-    assert!(
-        matches!(other, Err(rmcp::ServiceError::McpError(ref e)) if e.code.0 == -32602),
-        "{other:?}"
+    let uris: Vec<_> = skills.iter().map(|s| s.uri.as_str()).collect();
+    assert_eq!(uris, ["skill://mcp-hub/SKILL.md", DEMO_SKILL]);
+    // Each skill's SKILL.md is also among the hub's resources, as the spec has it.
+    let resources = client.peer().list_all_resources().await.unwrap();
+    let listed: Vec<_> = resources
+        .iter()
+        .map(|r| (r.uri.as_str(), r.name.as_str()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("skill://mcp-hub/SKILL.md", "mcp-hub"),
+            (DEMO_SKILL, skills[1].name())
+        ]
     );
+    let read = |uri: &'static str| {
+        let peer = client.peer().clone();
+        async move {
+            let read = peer
+                .read_resource_once(ReadResourceRequestParams::new(uri))
+                .await;
+            match read {
+                Ok(ReadResourceResponse::Complete(read)) => {
+                    let contents = serde_json::to_value(&read.contents[0]).unwrap();
+                    Ok(contents["text"].as_str().unwrap().to_owned())
+                }
+                Ok(other) => panic!("expected the file, got {other:?}"),
+                Err(rmcp::ServiceError::McpError(e)) => Err(e.code.0),
+                Err(e) => panic!("{e}"),
+            }
+        }
+    };
+    assert_eq!(read(DEMO_SKILL).await.unwrap(), DEMO_SKILL_TEXT);
+    // The hub's own, with its README, each as the skill's manifest says.
+    let own = client
+        .peer()
+        .get_skill(GetSkillRequestParams::new("skill://mcp-hub/SKILL.md"))
+        .await
+        .unwrap()
+        .skill;
+    assert_eq!(own, skills[0]);
+    let SkillResources::Files(files) = &own.resources else {
+        panic!("no files")
+    };
+    assert_eq!(files.len(), 2);
+    let text = read("skill://mcp-hub/SKILL.md").await.unwrap();
+    assert!(text.starts_with("---\nname: mcp-hub\n"));
+    files[0].verify(text.as_bytes()).unwrap();
+    let readme = read("skill://mcp-hub/README.md").await.unwrap();
+    assert!(readme.starts_with("# mcp-hub"));
+    files[1].verify(readme.as_bytes()).unwrap();
+    assert_eq!(read("skill://mcp-hub/missing.md").await, Err(-32602));
+    // Only skills' files: the hub has no other resources of its servers to give.
+    assert_eq!(read("file:///etc/passwd").await, Err(-32602));
     client.cancel().await.unwrap();
 }

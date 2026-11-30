@@ -9,6 +9,7 @@ pub mod login;
 pub mod oauth;
 pub mod results;
 pub mod secrets;
+pub mod skill;
 pub mod stats;
 pub mod ui;
 pub mod update;

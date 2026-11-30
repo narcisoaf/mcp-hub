@@ -165,7 +165,10 @@ async fn serve(config: Config, store: SecretStore) -> Result<()> {
     for upstream in &upstreams {
         upstream.keep_tools_in(&stats::state_dir().join("tools"));
     }
-    let hub = Hub::with_stats(upstreams, stats);
+    let mut hub = Hub::with_stats(upstreams, stats);
+    if !config.skills {
+        hub = hub.without_own_skill();
+    }
     mcp_hub::results::sweep(&stats::state_dir().join("results"));
     let names: Vec<_> = hub
         .upstreams()
@@ -212,19 +215,23 @@ fn tools(n: usize) -> &'static str {
 
 /// One server's line in `status`: its tool count, or what is wrong. `width` is that of the
 /// longest name.
-/// With the MCP version it speaks, if known.
+/// With the MCP version it speaks, if known, and how many skills it serves, if any.
 fn status_line(
     p: Paint,
     width: usize,
     name: &str,
     result: &Result<usize, String>,
     protocol: Option<&str>,
+    skills: Option<usize>,
 ) -> String {
+    let skills = skills.filter(|n| *n > 0);
+    let skills = skills.map(|n| format!(", {n} skill{}", if n == 1 { "" } else { "s" }));
+    let skills = skills.unwrap_or_default();
     if !p.on {
         // Plain, as before colors: scripts may read it.
         let protocol = protocol.map(|v| format!(" (MCP {v})")).unwrap_or_default();
         return match result {
-            Ok(n) => format!("ok    {name}: {n} tools{protocol}"),
+            Ok(n) => format!("ok    {name}: {n} tools{skills}{protocol}"),
             Err(e) => format!("FAIL  {name}: {e}"),
         };
     }
@@ -232,7 +239,7 @@ fn status_line(
     match result {
         Ok(n) => {
             let protocol = protocol.map(|v| format!("  MCP {v}")).unwrap_or_default();
-            let tools = format!("{:6}{protocol}", tools(*n));
+            let tools = format!("{:6}{skills}{protocol}", tools(*n));
             format!("  {}{name}  {n:>3} {}", p.ok(""), p.dim(tools.trim_end()))
         }
         Err(e) => format!(
@@ -284,8 +291,13 @@ async fn status(config: Config, store: SecretStore) -> Result<bool> {
                     (None, error) => Err(error.clone().unwrap_or_else(|| "no answer".into())),
                 };
                 let protocol = server.protocol.as_deref();
-                println!("{}", status_line(p, width, &server.name, &result, protocol));
+                let skills = server.skills.as_ref().map(Vec::len);
+                let line = status_line(p, width, &server.name, &result, protocol, skills);
+                println!("{line}");
                 results.push(result);
+            }
+            for warning in skill_warnings(&config, &servers) {
+                note(warning.clone(), format!("\n{}{warning}", p.warn("")));
             }
             let running: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
             let configured: Vec<_> = config.servers.iter().map(|s| s.name.as_str()).collect();
@@ -329,16 +341,58 @@ async fn status(config: Config, store: SecretStore) -> Result<bool> {
                 .map(|tools| tools.len())
                 .map_err(|e| e.to_string());
             let protocol = upstream.protocol();
-            let line = status_line(p, width, upstream.name(), &result, protocol.as_deref());
+            let protocol = protocol.as_deref();
+            let line = status_line(p, width, upstream.name(), &result, protocol, None);
             println!("{line}");
             results.push(result);
             upstream.close().await;
         }
     }
+    let instructions = mcp_hub::hub::instructions_of(config.servers.iter())
+        .chars()
+        .count();
+    if instructions > mcp_hub::hub::INSTRUCTIONS_LIMIT {
+        let warning = format!(
+            "The hub's instructions, with every server's description, are {instructions} characters: \
+             Claude Code reads only the first {}. Shorten the descriptions.",
+            mcp_hub::hub::INSTRUCTIONS_LIMIT
+        );
+        note(warning.clone(), format!("\n{}{warning}", p.warn("")));
+    }
     if p.on && !results.is_empty() {
         println!("{}", status_summary(p, &results));
     }
     Ok(results.iter().all(Result::is_ok))
+}
+
+/// What is wrong with the skills agents get, as the running hub listed them: a name two
+/// skills share (the hub passes on only the first), or more skills than Claude Code shows.
+fn skill_warnings(config: &Config, servers: &[http::ServerStatus]) -> Vec<String> {
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    if config.skills {
+        seen.push(("mcp-hub", "the hub"));
+    }
+    let mut warnings = Vec::new();
+    for server in servers {
+        for skill in server.skills.iter().flatten() {
+            match seen.iter().find(|(name, _)| name == skill) {
+                Some((_, first)) => warnings.push(format!(
+                    "{}'s skill {skill} is left out: {first} has one of that name.",
+                    server.name
+                )),
+                None => seen.push((skill, &server.name)),
+            }
+        }
+    }
+    if seen.len() > mcp_hub::hub::SKILLS_LIMIT {
+        warnings.push(format!(
+            "Agents get {} skills, and Claude Code shows only {} of one server (the hub is one). \
+             Give some servers \"skills\": false.",
+            seen.len(),
+            mcp_hub::hub::SKILLS_LIMIT
+        ));
+    }
+    warnings
 }
 
 /// `mcp-hub stats`: the record of the last days, and the tools the running hub lists.
@@ -685,5 +739,37 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warns_of_skills_agents_cannot_tell_apart_or_see() {
+        let config = mcp_hub::config::parse_config(r#"{"servers":{}}"#).unwrap();
+        let server = |name: &str, skills: Vec<String>| http::ServerStatus {
+            name: name.into(),
+            tools: Some(1),
+            error: None,
+            protocol: None,
+            skills: Some(skills),
+        };
+        let servers = [
+            server("a", vec!["deploy".into(), "mcp-hub".into()]),
+            server("b", vec!["deploy".into()]),
+        ];
+        assert_eq!(
+            skill_warnings(&config, &servers),
+            [
+                "a's skill mcp-hub is left out: the hub has one of that name.",
+                "b's skill deploy is left out: a has one of that name.",
+            ]
+        );
+        let many = (0..100).map(|i| format!("s{i}")).collect();
+        let warnings = skill_warnings(&config, &[server("c", many)]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("Agents get 101 skills"), "{warnings:?}");
     }
 }

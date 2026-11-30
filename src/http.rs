@@ -124,19 +124,12 @@ impl Endpoint {
         if status {
             let servers = self.hub.status().await.into_iter();
             let servers: Vec<_> = servers
-                .map(|(name, listed, protocol)| match listed {
-                    Ok(tools) => ServerStatus {
-                        name,
-                        tools: Some(tools),
-                        error: None,
-                        protocol,
-                    },
-                    Err(error) => ServerStatus {
-                        name,
-                        tools: None,
-                        error: Some(error),
-                        protocol,
-                    },
+                .map(|report| ServerStatus {
+                    name: report.name,
+                    tools: report.tools.as_ref().ok().copied(),
+                    error: report.tools.err(),
+                    protocol: report.protocol,
+                    skills: report.skills,
                 })
                 .collect();
             let body = serde_json::to_vec(&servers).unwrap_or_default();
@@ -286,6 +279,9 @@ pub struct ServerStatus {
     /// The MCP version it speaks, if it was reached. Not from hubs before 0.9.
     #[serde(default)]
     pub protocol: Option<String>,
+    /// The names of its skills, if the hub passes them on. Not from hubs before 0.10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
 }
 
 /// Ask the hub on `port` how its servers are. `None` if no hub that can answer this runs

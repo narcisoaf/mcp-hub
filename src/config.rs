@@ -14,6 +14,8 @@ pub struct Config {
     pub login_port: u16,
     /// In config-file order.
     pub servers: Vec<ServerConfig>,
+    /// Serve the hub's own skill (how to set it up), and by default the servers' skills.
+    pub skills: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -41,8 +43,11 @@ pub struct ServerConfig {
     /// The parameter in which this server's tools take the folder the agent works in. The hub
     /// fills it in from the agent's `mcp-hub connect` and leaves it out of the tools it lists.
     pub folder_argument: Option<String>,
-    /// Pass on the server's skills (the MCP Skills extension), if it serves some. Off unless
-    /// asked for: agents that load skills list each one's name and description up front.
+    /// Tools of this server, by their own name, that agents with tool search load up front
+    /// rather than look for (`anthropic/alwaysLoad`): for the ones most sessions call.
+    pub always_load: Vec<String>,
+    /// Pass on the server's skills (the MCP Skills extension), if it serves some. Agents list
+    /// each one's name and description up front, and load the rest when a task calls for it.
     pub skills: bool,
 }
 
@@ -145,6 +150,8 @@ struct RawConfig {
     max_result: Option<usize>,
     /// Each server can say otherwise.
     compact_results: Option<bool>,
+    /// The hub's own skill, and each server's unless it says otherwise.
+    skills: Option<bool>,
     #[serde(default)]
     servers: serde_json::Map<String, serde_json::Value>,
 }
@@ -171,6 +178,7 @@ struct RawServer {
     max_result: Option<usize>,
     compact_results: Option<bool>,
     folder_argument: Option<String>,
+    always_load: Option<Vec<String>>,
     skills: Option<bool>,
     description: Option<String>,
     oauth: Option<RawOAuth>,
@@ -218,6 +226,14 @@ fn valid_secret_env_name(name: &str) -> bool {
 }
 
 /// What JSON Schema properties are named in practice, and agents' function calling accepts.
+/// A tool's name as MCP allows it.
+fn valid_tool_name(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
 fn valid_argument_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
@@ -320,13 +336,19 @@ pub fn parse_config(text: &str) -> Result<Config> {
         let max_result = max_result.filter(|max| *max > 0);
         let compact_results = s.compact_results.take();
         let compact_results = compact_results.or(raw.compact_results).unwrap_or(false);
-        let skills = s.skills.take().unwrap_or(false);
+        let skills = s.skills.take().or(raw.skills).unwrap_or(true);
         let folder_argument = s.folder_argument.take();
         if let Some(name) = &folder_argument
             && !valid_argument_name(name)
         {
             bail!(
                 "{at}.folderArgument: expected a parameter name of 1-64 characters of A-Z, a-z, 0-9, _ and -"
+            );
+        }
+        let always_load = s.always_load.take().unwrap_or_default();
+        if let Some(name) = always_load.iter().find(|name| !valid_tool_name(name)) {
+            bail!(
+                "{at}.alwaysLoad: \"{name}\" is not a tool name: expected 1-128 characters of A-Z, a-z, 0-9, _, - and ."
             );
         }
         let skip_when_env = s.skip_when_env.take();
@@ -397,6 +419,7 @@ pub fn parse_config(text: &str) -> Result<Config> {
             max_result,
             compact_results,
             folder_argument,
+            always_load,
             skills,
         });
     }
@@ -404,6 +427,7 @@ pub fn parse_config(text: &str) -> Result<Config> {
         port,
         login_port,
         servers,
+        skills: raw.skills.unwrap_or(true),
     })
 }
 
@@ -532,6 +556,34 @@ mod tests {
             (a.max_result, a.compact_results),
             (Some(DEFAULT_MAX_RESULT), false)
         );
+    }
+
+    #[test]
+    fn always_load() {
+        let c = parse_config(
+            r#"{"servers":{"a":{"url":"https://a/","alwaysLoad":["read","search"]},"b":{"url":"https://b/"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.servers[0].always_load, ["read", "search"]);
+        assert!(c.servers[1].always_load.is_empty());
+        let bad = r#"{"servers":{"a":{"url":"https://a/","alwaysLoad":["a b"]}}}"#;
+        assert!(parse_config(bad).is_err());
+    }
+
+    #[test]
+    fn skills() {
+        let servers = r#""a":{"url":"https://a/"},"b":{"url":"https://b/","skills":false}"#;
+        let skills = |json: &str| {
+            let c = parse_config(json).unwrap();
+            let servers: Vec<_> = c.servers.iter().map(|s| s.skills).collect();
+            (c.skills, servers)
+        };
+        let on = skills(&format!(r#"{{"servers":{{{servers}}}}}"#));
+        assert_eq!(on, (true, vec![true, false]));
+        let off = skills(&format!(r#"{{"skills":false,"servers":{{{servers}}}}}"#));
+        assert_eq!(off, (false, vec![false, false]));
+        let back = r#"{"skills":false,"servers":{"a":{"url":"https://a/","skills":true}}}"#;
+        assert_eq!(skills(back), (false, vec![true]));
     }
 
     #[test]

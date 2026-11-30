@@ -10,9 +10,10 @@ use rmcp::{
     model::{
         CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
         DiscoverResult, GetSkillRequestParams, GetSkillResult, Implementation,
-        InitializeRequestParams, InitializeResult, JsonObject, ListSkillsResult, ListToolsResult,
-        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse,
-        ResourcesCapability, SKILLS_EXTENSION_ID, ServerCapabilities, ServerConfig, Skill, Tool,
+        InitializeRequestParams, InitializeResult, JsonObject, ListResourcesResult,
+        ListSkillsResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourcesCapability,
+        SKILLS_EXTENSION_ID, ServerCapabilities, ServerConfig, Skill, SkillResources, Tool,
     },
     service::RequestContext,
 };
@@ -130,6 +131,14 @@ impl Client {
     /// The servers left out, for an event; nothing when there are none.
     fn skipped(&self) -> Option<&[String]> {
         (!self.skip.is_empty()).then_some(&self.skip[..])
+    }
+
+    /// Which session an event is from, so that `mcp-hub stats` can count sessions: the random
+    /// end of the name `mcp-hub connect` gives it, shortened.
+    fn session_tag(&self) -> Option<&str> {
+        let session = self.session.as_deref()?;
+        let random = session.rsplit('.').next().unwrap_or(session);
+        Some(&random[..random.len().min(8)])
     }
 
     fn skips(&self, upstream: &Upstream) -> bool {
@@ -273,6 +282,16 @@ pub(crate) fn hub_tools(server: &str, tools: &[Tool], max_description: Option<us
     listed
 }
 
+/// In a tool's `_meta`: Claude Code loads the tool up front instead of through tool search.
+const ALWAYS_LOAD_META: &str = "anthropic/alwaysLoad";
+
+/// Mark `tool` to be loaded up front by agents with tool search: see `alwaysLoad`.
+fn always_load(tool: &mut Tool) {
+    let meta = tool.meta.get_or_insert_with(Default::default);
+    meta.0
+        .insert(ALWAYS_LOAD_META.to_owned(), Value::Bool(true));
+}
+
 /// `tool` without its parameter `argument`, which the hub fills in itself. Also without the
 /// `properties` and `required` that leaves empty, as a server's tool that takes nothing else
 /// was before a relay added the parameter. A tool without it is passed on as it came.
@@ -325,6 +344,17 @@ fn describe_tool() -> Tool {
     .expect("a valid tool")
 }
 
+/// How one server is, for `mcp-hub status`.
+pub struct ServerReport {
+    pub name: String,
+    /// How many tools it has, or why it could not say.
+    pub tools: Result<usize, String>,
+    /// The MCP version it speaks, once reached.
+    pub protocol: Option<String>,
+    /// The names of the skills it serves, if the hub passes them on.
+    pub skills: Option<Vec<String>>,
+}
+
 #[derive(Clone)]
 pub struct Hub {
     upstreams: Arc<Vec<Arc<Upstream>>>,
@@ -335,6 +365,8 @@ pub struct Hub {
     started: u128,
     /// Which server each skill listed is from, by the URI its files start with.
     skills: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Whether to serve the hub's own skill, [`crate::skill`].
+    own_skill: bool,
 }
 
 /// The URIs of skills' files start with this.
@@ -342,6 +374,48 @@ const SKILL_SCHEME: &str = "skill://";
 
 /// Most pages of skills asked of one server.
 const MAX_SKILL_PAGES: usize = 20;
+
+/// Every skill `upstream` lists, page after page.
+async fn skills_of(upstream: &Upstream) -> Result<Vec<Skill>, UpstreamError> {
+    upstream
+        .ask("skills/list", |peer| async move {
+            let (mut skills, mut cursor) = (Vec::new(), None);
+            for _ in 0..MAX_SKILL_PAGES {
+                let params = cursor.map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
+                let page = peer.list_skills(params).await?;
+                skills.extend(page.skills);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            Ok(skills)
+        })
+        .await
+}
+
+/// Claude Code cuts server instructions longer than this, in characters.
+pub const INSTRUCTIONS_LIMIT: usize = 4096;
+
+/// Claude Code shows at most this many skills of one server, and the hub is one server.
+pub const SKILLS_LIMIT: usize = 100;
+
+/// The hub's instructions for an agent that gets `servers`: what each one is for.
+pub fn instructions_of<'a>(
+    servers: impl Iterator<Item = &'a crate::config::ServerConfig>,
+) -> String {
+    let mut text = format!(
+        "Tools from several MCP servers, named \"<server>{SEP}<tool>\". \
+         Look for a server's tools when the task matches it:"
+    );
+    for server in servers {
+        text.push_str(&format!("\n- {}", server.name));
+        if let Some(d) = &server.description {
+            text.push_str(&format!(": {d}"));
+        }
+    }
+    text
+}
 
 /// Where a skill's files are: the URI of its `SKILL.md` without that name.
 fn skill_root(uri: &str) -> &str {
@@ -406,7 +480,19 @@ impl Hub {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos()),
             skills: Arc::default(),
+            own_skill: true,
         }
+    }
+
+    /// A hub that serves no skill of its own, only its servers'.
+    pub fn without_own_skill(mut self) -> Self {
+        self.own_skill = false;
+        self
+    }
+
+    /// Whether this hub serves skills at all: its own, or some of its servers'.
+    fn serves_skills(&self) -> bool {
+        self.own_skill || self.upstreams.iter().any(|u| u.serves_skills())
     }
 
     /// The servers whose skills `client` gets.
@@ -415,37 +501,34 @@ impl Hub {
         upstreams.filter(|u| u.serves_skills() && !client.skips(u))
     }
 
-    /// Every skill of every server that serves some, for `client`, in config order.
+    /// The hub's own skill, then every skill of every server that serves some, for `client`,
+    /// in config order. A skill named as one before it is left out: agents tell skills by name.
     async fn list_skills_for(&self, client: &Client) -> Vec<Skill> {
-        let asking = self.skill_servers(client).map(|u| async move {
-            let listed = u
-                .ask("skills/list", |peer| async move {
-                    let (mut skills, mut cursor) = (Vec::new(), None);
-                    for _ in 0..MAX_SKILL_PAGES {
-                        let params =
-                            cursor.map(|c| PaginatedRequestParams::default().with_cursor(Some(c)));
-                        let page = peer.list_skills(params).await?;
-                        skills.extend(page.skills);
-                        cursor = page.next_cursor;
-                        if cursor.is_none() {
-                            break;
-                        }
-                    }
-                    Ok(skills)
-                })
-                .await;
-            (u, listed)
-        });
+        let asking = self
+            .skill_servers(client)
+            .map(|u| async move { (u, skills_of(u).await) });
         let mut skills = Vec::new();
+        if self.own_skill {
+            skills.push(crate::skill::skill());
+        }
         for (upstream, listed) in futures::future::join_all(asking).await {
             match listed {
                 Ok(listed) => {
                     let mut owners = self.skills.lock().unwrap();
-                    for skill in &listed {
+                    for skill in listed {
+                        if let Some(first) = skills.iter().find(|s| s.name() == skill.name()) {
+                            tracing::warn!(
+                                "[{}] skill {} left out: {} has one of that name",
+                                upstream.name(),
+                                skill.name(),
+                                first.uri
+                            );
+                            continue;
+                        }
                         let root = skill_root(&skill.uri).to_owned();
                         owners.insert(root, upstream.name().to_owned());
+                        skills.push(skill);
                     }
-                    skills.extend(listed);
                 }
                 Err(e) => tracing::warn!("[{}] skills/list failed: {e}", upstream.name()),
             }
@@ -472,7 +555,8 @@ impl Hub {
         }
     }
 
-    /// Record a request for a skill or its files.
+    /// Record a request for skills or a skill's files, with what it was `about`: how many
+    /// skills were listed and their names' and descriptions' size, or which skill and file.
     fn record_skill(
         &self,
         client: &Client,
@@ -480,17 +564,44 @@ impl Hub {
         method: &str,
         started: Instant,
         ok: bool,
+        about: Value,
     ) {
-        self.stats.record(
-            "skill",
-            json!({
-                "server": server,
-                "method": method,
-                "client": client.name,
-                "ms": started.elapsed().as_millis() as u64,
-                "outcome": if ok { "ok" } else { "failed" },
-            }),
-        );
+        let mut event = json!({
+            "server": server,
+            "method": method,
+            "client": client.name,
+            "session": client.session_tag(),
+            "ms": started.elapsed().as_millis() as u64,
+            "outcome": if ok { "ok" } else { "failed" },
+        });
+        if let (Some(event), Value::Object(about)) = (event.as_object_mut(), about) {
+            event.extend(about);
+        }
+        self.stats.record("skill", event);
+    }
+
+    /// For the record: how many skills a list has, and the characters of their names and
+    /// descriptions, which an agent takes in up front.
+    fn listed(skills: &[Skill]) -> Value {
+        let chars = skills.iter().map(|skill| {
+            let front = &skill.frontmatter;
+            front.name.chars().count() + front.description.chars().count()
+        });
+        json!({"skills": skills.len(), "chars": chars.sum::<usize>()})
+    }
+
+    /// For the record: the skill a file at `uri` belongs to, and the file's path in it.
+    fn file_of(&self, uri: &str) -> Value {
+        let root = if uri.starts_with(crate::skill::ROOT) {
+            Some(crate::skill::ROOT.to_owned())
+        } else {
+            let owners = self.skills.lock().unwrap();
+            let roots = owners.keys().filter(|root| uri.starts_with(root.as_str()));
+            roots.max_by_key(|root| root.len()).cloned()
+        };
+        let root = root.unwrap_or_else(|| skill_root(uri).to_owned());
+        let name = root.trim_end_matches('/').rsplit('/').next().unwrap_or("?");
+        json!({"skill": name, "file": &uri[root.len().min(uri.len())..]})
     }
 
     /// For an agent that leaves out the servers in `skip`: something that changes whenever
@@ -509,15 +620,21 @@ impl Hub {
     }
 
     /// Ask every server for its tools now, all at once: how many it has, or why it failed,
-    /// and the MCP version it speaks. In config order.
-    pub async fn status(&self) -> Vec<(String, Result<usize, String>, Option<String>)> {
+    /// the MCP version it speaks, and the names of its skills if it serves some (the hub
+    /// knows once it has connected). In config order.
+    pub async fn status(&self) -> Vec<ServerReport> {
         let asking = self.upstreams.iter().map(|u| async move {
             let listed = u.list_tools().await;
-            (
-                u.name().to_owned(),
-                listed.map(|t| t.len()).map_err(|e| e.to_string()),
-                u.protocol(),
-            )
+            let skills = match u.serves_skills() {
+                true => skills_of(u).await.ok(),
+                false => None,
+            };
+            ServerReport {
+                name: u.name().to_owned(),
+                tools: listed.map(|t| t.len()).map_err(|e| e.to_string()),
+                protocol: u.protocol(),
+                skills: skills.map(|s| s.iter().map(|s| s.name().to_owned()).collect()),
+            }
         });
         futures::future::join_all(asking).await
     }
@@ -566,17 +683,8 @@ impl Hub {
     }
 
     fn instructions_for(&self, client: &Client) -> String {
-        let mut text = format!(
-            "Tools from several MCP servers, named \"<server>{SEP}<tool>\". \
-             Look for a server's tools when the task matches it:"
-        );
-        for u in self.upstreams.iter().filter(|u| !client.skips(u)) {
-            text.push_str(&format!("\n- {}", u.name()));
-            if let Some(d) = &u.server.description {
-                text.push_str(&format!(": {d}"));
-            }
-        }
-        text
+        let upstreams = self.upstreams.iter().filter(|u| !client.skips(u));
+        instructions_of(upstreams.map(|u| &u.server))
     }
 
     /// Every upstream's tools, from each one's cached list: see [`Upstream::tools`].
@@ -594,11 +702,25 @@ impl Hub {
         for (upstream, (list, generation)) in upstreams.iter().zip(lists) {
             changes = changes.wrapping_add(generation);
             let list = list.iter().flat_map(|list| list.iter());
+            let first = tools.len();
             match client.folder_for(upstream) {
                 Some((argument, _)) => {
                     tools.extend(list.map(|tool| without_argument(tool, argument)));
                 }
                 None => tools.extend(list.cloned()),
+            }
+            let always = &upstream.server.always_load;
+            if !always.is_empty() {
+                let prefix = format!("{}{SEP}", upstream.name());
+                for tool in &mut tools[first..] {
+                    let own = tool
+                        .name
+                        .strip_prefix(prefix.as_str())
+                        .unwrap_or(&tool.name);
+                    if always.iter().any(|name| name == own) {
+                        always_load(tool);
+                    }
+                }
             }
         }
         let mut listing = self.upstreams.iter().filter(|u| !client.skips(u));
@@ -662,8 +784,9 @@ impl Hub {
 impl ServerHandler for Hub {
     fn get_info(&self) -> ServerConfig {
         let mut capabilities = ServerCapabilities::builder().enable_tools().build();
-        // A skill's files are resources: the hub serves those of its servers' skills.
-        if self.upstreams.iter().any(|u| u.serves_skills()) {
+        // A skill's files are resources: the hub serves those of its own skill and its
+        // servers' skills.
+        if self.serves_skills() {
             capabilities.resources = Some(ResourcesCapability::default());
             let skills = (SKILLS_EXTENSION_ID.to_owned(), JsonObject::new());
             capabilities.extensions = Some([skills].into_iter().collect());
@@ -709,6 +832,7 @@ impl ServerHandler for Hub {
             "list",
             json!({
                 "client": client.name,
+                "session": client.session_tag(),
                 "skip": client.skipped(),
                 "ms": started.elapsed().as_millis() as u64,
                 "tools": tools.len(),
@@ -732,7 +856,8 @@ impl ServerHandler for Hub {
     ) -> Result<ListSkillsResult, ErrorData> {
         let (client, started) = (Client::of(&context), Instant::now());
         let skills = self.list_skills_for(&client).await;
-        self.record_skill(&client, "hub", "skills/list", started, true);
+        let about = Self::listed(&skills);
+        self.record_skill(&client, "hub", "skills/list", started, true, about);
         let mut result = ListSkillsResult::with_all_items(skills);
         result.ttl_ms = Some(LIST_TTL_MS);
         result.cache_scope = Some(CacheScope::Private);
@@ -745,6 +870,14 @@ impl ServerHandler for Hub {
         context: RequestContext<RoleServer>,
     ) -> Result<GetSkillResult, ErrorData> {
         let (client, started) = (Client::of(&context), Instant::now());
+        let own = crate::skill::skill();
+        if self.own_skill && request.uri == own.uri {
+            let about = self.file_of(&request.uri);
+            self.record_skill(&client, "hub", "skills/get", started, true, about);
+            return Ok(GetSkillResult::new(own)
+                .with_ttl_ms(LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Public));
+        }
         let Some(upstream) = self.skill_owner(&client, &request.uri) else {
             let message = format!("No skill at {}", request.uri);
             return Err(ErrorData::invalid_params(message, None));
@@ -755,8 +888,38 @@ impl ServerHandler for Hub {
                 async move { peer.get_skill(request).await }
             })
             .await;
-        self.record_skill(&client, upstream.name(), "skills/get", started, got.is_ok());
+        let (server, about) = (upstream.name(), self.file_of(&request.uri));
+        self.record_skill(&client, server, "skills/get", started, got.is_ok(), about);
         got.map_err(|e| rpc_error(upstream.name(), e))
+    }
+
+    // The spec has a server of skills list each one's `SKILL.md` among its resources too.
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let (client, started) = (Client::of(&context), Instant::now());
+        let skills = self.list_skills_for(&client).await;
+        let about = Self::listed(&skills);
+        self.record_skill(&client, "hub", "resources/list", started, true, about);
+        let resources = skills.into_iter().map(|skill| {
+            let size = match &skill.resources {
+                SkillResources::Files(files) => files.iter().find(|f| f.uri == skill.uri),
+                _ => None,
+            };
+            let resource = Resource::new(&skill.uri, &skill.frontmatter.name)
+                .with_description(&skill.frontmatter.description)
+                .with_mime_type("text/markdown");
+            match size {
+                Some(file) => resource.with_size(file.size),
+                None => resource,
+            }
+        });
+        let mut result = ListResourcesResult::with_all_items(resources.collect());
+        result.ttl_ms = Some(LIST_TTL_MS);
+        result.cache_scope = Some(CacheScope::Private);
+        Ok(result)
     }
 
     async fn read_resource(
@@ -765,13 +928,26 @@ impl ServerHandler for Hub {
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
         let (client, started) = (Client::of(&context), Instant::now());
+        if self.own_skill && request.uri.starts_with(crate::skill::ROOT) {
+            let read = crate::skill::read(&request.uri);
+            let (ok, about) = (read.is_some(), self.file_of(&request.uri));
+            self.record_skill(&client, "hub", "resources/read", started, ok, about);
+            let Some(contents) = read else {
+                let message = format!("No file at {} in the skill of mcp-hub", request.uri);
+                return Err(ErrorData::invalid_params(message, None));
+            };
+            let result = ReadResourceResult::new(vec![contents])
+                .with_ttl_ms(LIST_TTL_MS)
+                .with_cache_scope(CacheScope::Public);
+            return Ok(result.into());
+        }
         let owner = request.uri.starts_with(SKILL_SCHEME);
         let Some(upstream) = owner
             .then(|| self.skill_owner(&client, &request.uri))
             .flatten()
         else {
             let message = format!(
-                "No resource at {}: mcp-hub serves only the files of its servers' skills",
+                "No resource at {}: mcp-hub serves only the files of skills",
                 request.uri
             );
             return Err(ErrorData::invalid_params(message, None));
@@ -782,12 +958,14 @@ impl ServerHandler for Hub {
                 async move { peer.read_resource_once(request).await }
             })
             .await;
+        let (server, about) = (upstream.name(), self.file_of(&request.uri));
         self.record_skill(
             &client,
-            upstream.name(),
+            server,
             "resources/read",
             started,
             read.is_ok(),
+            about,
         );
         read.map_err(|e| rpc_error(upstream.name(), e))
     }
@@ -807,6 +985,7 @@ impl ServerHandler for Hub {
                     "server": "hub",
                     "tool": "describe",
                     "client": client.name,
+                    "session": client.session_tag(),
                     "skip": client.skipped(),
                     "ms": started.elapsed().as_millis() as u64,
                     "outcome": "ok",
@@ -896,6 +1075,7 @@ impl ServerHandler for Hub {
                 "server": upstream.name(),
                 "tool": tool,
                 "client": client.name,
+                "session": client.session_tag(),
                 "skip": client.skipped(),
                 "ms": started.elapsed().as_millis() as u64,
                 "outcome": outcome,

@@ -224,7 +224,10 @@ stdio server, see [Local (stdio) servers](#local-stdio-servers)).
 
 - `url`: `https`, or `http` on loopback (`127.0.0.1`, `localhost`) only.
 - `description`: agents see it in the hub's MCP instructions and use it to
-  decide when to look for that server's tools. Keep it short and concrete.
+  decide when to look for that server's tools. Keep it short and concrete: at
+  most 300 characters. Claude Code reads only the first 4,096 characters of the
+  instructions, and `mcp-hub status` warns when all the descriptions together
+  pass that.
 - Authentication, one of:
   - `"oauth": {}` for servers with OAuth (discovery plus dynamic client
     registration, as most hosted MCP servers do). Then log in:
@@ -270,12 +273,20 @@ stdio server, see [Local (stdio) servers](#local-stdio-servers)).
   path in every call. A call that names a folder itself keeps it. An agent set
   up with `headers` says no folder, so it gets the parameter listed as the server
   has it. Subagents share their agent's `connect`, hence its folder.
-- `skills`: optional, `true` to pass on the server's skills, if it serves some.
-  See [Skills](#skills).
+- `alwaysLoad`: optional, a list of this server's tools, by their own names, that
+  agents with tool search load up front instead of looking for them
+  (`"alwaysLoad": ["read", "search"]`). The hub marks them with
+  `_meta["anthropic/alwaysLoad"]`, which Claude Code reads. That saves the
+  search in a session that calls them, but every session then carries their
+  definitions on every turn: worth it for tools that most sessions call.
+  `mcp-hub stats` says what share of sessions called each server.
+- `skills`: optional, `false` to keep the server's skills, if it serves some,
+  from agents. Also accepted at the top level, where `false` turns off the
+  hub's own skill too and is every server's default. See [Skills](#skills).
 
 Then restart the hub and check it:
 
-    mcp-hub status                     # tool count and MCP version per server, or what is wrong
+    mcp-hub status                     # tools, skills and MCP version per server, or what is wrong
 
 Agents pick up the new tools on their next session (Claude Code: `/mcp` →
 reconnect; Cursor: toggle the server in settings).
@@ -329,19 +340,49 @@ version each server speaks.
 
 ### Skills
 
-A server of MCP 2026-07-28 may also serve skills (the Skills extension): files
-of instructions, each with a name and a description, that an agent loads when
-a task calls for them. Claude Code (2.1.332 on) shows them as `hub:<skill>`.
-With `"skills": true` the hub serves that server's skills as its own. It lists
-them (`skills/list`) and reads their files (`resources/read` of `skill://`
-URIs) from the server that listed them; it serves no other resources.
+A server of MCP 2026-07-28 may also serve skills (the Skills extension). A skill
+is a folder of instructions with a name and a description, which an agent loads
+when a task calls for it. The hub serves the skills of all its servers as its
+own, and one of its own.
 
-Off unless asked for: an agent that loads skills lists every name and
-description up front, in every session, as it does tools without tool search.
-Cloudflare's 24 skills take about 5,800 characters (about 1,400 tokens). The
-hub knows that a server serves skills once it has connected to it, and
-remembers it across restarts; until then it does not offer them. A `perAgent`
-server's skills are not passed on.
+- **How agents get them.** The hub lists the skills (`skills/list`, and each
+  `SKILL.md` in `resources/list`, as the spec asks). It reads their files
+  (`resources/read` of `skill://` URIs) from the server that listed them. It
+  serves no other resources. Agents tell skills apart by name, so of two with
+  the same name only the first is passed on (the hub's own, then in config
+  order). `mcp-hub status` shows each server's skills and says when one is
+  left out that way, or when there are more than the 100 Claude Code shows of
+  one server, which the hub is to it.
+- **What they cost.** An agent lists every skill's name and description up
+  front, in every session, and reads a skill's files only when it uses it. The
+  30 skills of the servers this was built against take about 6,900 characters
+  (about 1,700 tokens):
+  - Cloudflare: 24 skills, about 5,800 characters
+  - friday: 5 skills
+  - the hub's own skill
+
+  Claude Code's `/skills` puts each at 30 to 160 tokens. In a test of these 30
+  (as local skills, since `claude -p` does not load MCP skills), they added
+  about 2,700 tokens to each session, which the prompt cache absorbs after the
+  first. Unrelated tasks loaded none of them. Asked how to add a server, the
+  agent loaded `mcp-hub` every time, and needed 3 turns instead of 7–10 and
+  58k tokens instead of 135k. An interactive session loaded `hub:mcp-hub`
+  through the hub the same way. `mcp-hub stats` shows which skills agents load.
+  To keep a server's skills from agents, give it `"skills": false`.
+- **When the hub knows of them.** The hub learns that a server serves skills
+  once it has connected to it, and remembers this across restarts. Until then
+  it does not offer them. A `perAgent` server's skills are not passed on.
+- **The hub's own skill, `mcp-hub`.** It covers adding a server, connecting an
+  agent, and finding out why a server or its tools are missing. It comes with
+  this README as a file to read for the details. It is built into the binary
+  (`skills/mcp-hub/SKILL.md`), so it always matches the version that serves it.
+  `"skills": false` at the top level of the config turns it off, along with
+  every server's skills unless a server says `true`.
+- **Agents.** Claude Code (2.1.331 on) loads MCP skills in interactive sessions,
+  on Pro, Max and Ultra plans (a Team or Enterprise organization turns them
+  on). It shows them as `hub:<skill>` in `/skills`. Not in `claude -p`, the
+  Agent SDK or cloud sessions, where it only lists three more tools for
+  resources, by name. Codex does not ask for skills yet.
 
 ### Long descriptions
 
@@ -551,8 +592,10 @@ fails and what costs agents context:
     mcp-hub stats --all        # also name the tools nobody called
     mcp-hub stats --json       # the same numbers, for a script or an agent
 
-It shows, per tool, the calls, failures, durations and result sizes; the same
-per agent (an agent that was not given a server shows as "without <server>");
+It shows, per tool, the calls, failures, durations and result sizes; how many
+agent sessions there were and what share called each server (for agents set up
+with `mcp-hub connect`, which names the session); how many skills agents get
+up front, and which they loaded; the same per agent (an agent that was not given a server shows as "without <server>");
 how often each server connected, stopped and why, and failed; and, asked of the
 running hub as an agent behind `mcp-hub connect` in the current folder gets
 them, what the tools cost an agent's context and which were never called:
@@ -615,11 +658,12 @@ dropped when full; delete the directory to start over.
 - Each server's last tool list, for a restarted hub: `~/.local/state/mcp-hub/tools/`
 - Service, Linux: `~/.config/systemd/user/mcp-hub.service`, generated from `systemd/`
 - Service, macOS: `~/Library/LaunchAgents/dev.mcp-hub.plist`, generated from `launchd/`
+- The hub's own skill: `skills/mcp-hub/SKILL.md`, built into the binary with this README
 - Code: `src/http.rs` (inbound checks), `src/hub.rs` (tool merging and routing),
   `src/connect.rs` (what agents run to reach the hub),
   `src/upstream.rs` (HTTP and stdio upstreams), `src/oauth.rs`, `src/login.rs`,
   `src/secrets.rs` (keyring), `src/stats.rs` (the record and `mcp-hub stats`),
-  `src/results.rs` (`maxResult`, `compactResults`)
+  `src/results.rs` (`maxResult`, `compactResults`), `src/skill.rs` (the hub's own skill)
 
 ## Security model
 

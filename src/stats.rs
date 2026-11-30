@@ -5,7 +5,7 @@
 //! a server started, stopped and failed. Never what was asked or answered. Nothing leaves
 //! the machine.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -213,15 +213,33 @@ pub fn summary(dir: &Path, days: u64, listed: Option<(&[Value], &str)>) -> Value
     let mut errors: BTreeMap<(String, String), u64> = BTreeMap::new();
     // Per server, as of its last tool list: tools with a description cut, and bytes saved.
     let mut cuts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    // Skills: lists asked for, the last list's size, and per (skill, server) gets, file reads
+    // and failures.
+    let (mut skill_lists, mut last_list) = (0u64, json!({"skills": 0, "chars": 0}));
+    let mut by_skill: BTreeMap<(String, String), [u64; 3]> = BTreeMap::new();
+    // Agent sessions (of agents set up with `mcp-hub connect`), and those that called each
+    // server's tools.
+    let mut sessions: BTreeSet<&str> = BTreeSet::new();
+    let mut sessions_by_server: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     let mut count = |server: &Value, what: &str| {
         let server = servers.entry(server.as_str().unwrap_or("?").to_owned());
         let n = server.or_default().entry(what).or_insert(json!(0));
         *n = json!(n.as_u64().unwrap_or(0) + 1);
     };
     for e in &events {
+        let session = e["session"].as_str();
+        if let Some(session) = session {
+            sessions.insert(session);
+        }
         match e["ev"].as_str().unwrap_or("") {
             "call" => {
                 let server = e["server"].as_str().unwrap_or("?");
+                if let Some(session) = session {
+                    sessions_by_server
+                        .entry(server)
+                        .or_default()
+                        .insert(session);
+                }
                 let tool = format!("{server}__{}", e["tool"].as_str().unwrap_or("?"));
                 if let Some(error) = e["error"].as_str() {
                     *errors.entry((tool.clone(), error.to_owned())).or_default() += 1;
@@ -236,6 +254,19 @@ pub fn summary(dir: &Path, days: u64, listed: Option<(&[Value], &str)>) -> Value
                 let cut = (e["toolsCut"].as_u64().unwrap_or(0), saved);
                 cuts.insert(e["server"].as_str().unwrap_or("?").to_owned(), cut);
             }
+            "skill" => match e["method"].as_str().unwrap_or("") {
+                "skills/list" | "resources/list" => {
+                    skill_lists += 1;
+                    last_list = json!({"skills": e["skills"], "chars": e["chars"]});
+                }
+                method => {
+                    let skill = e["skill"].as_str().unwrap_or("?").to_owned();
+                    let server = e["server"].as_str().unwrap_or("?").to_owned();
+                    let counts = by_skill.entry((skill, server)).or_default();
+                    counts[usize::from(method != "skills/get")] += 1;
+                    counts[2] += u64::from(e["outcome"] != "ok");
+                }
+            },
             "connect" => count(&e["server"], "connected"),
             "fail" => count(&e["server"], "failed"),
             "stop" => count(&e["server"], e["why"].as_str().unwrap_or("stopped")),
@@ -256,7 +287,29 @@ pub fn summary(dir: &Path, days: u64, listed: Option<(&[Value], &str)>) -> Value
     let mut errors: Vec<_> = errors.into_iter().collect();
     errors.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
 
+    let mut by_server: Vec<_> = sessions_by_server
+        .iter()
+        .map(|(server, called)| (*server, called.len()))
+        .collect();
+    by_server.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let mut used: Vec<_> = by_skill.into_iter().collect();
+    used.sort_by_key(|(_, [gets, reads, _])| std::cmp::Reverse(gets + reads));
     let mut summary = json!({
+        "sessions": {
+            "total": sessions.len(),
+            "byServer": by_server.iter().map(|(server, n)| {
+                json!({"server": server, "sessions": n})
+            }).collect::<Vec<_>>(),
+        },
+        "skills": {
+            "lists": skill_lists,
+            "listed": last_list["skills"],
+            "upFrontChars": last_list["chars"],
+            "used": used.iter().map(|((skill, server), [gets, reads, failed])| {
+                json!({"skill": skill, "server": server, "gets": gets, "reads": reads,
+                       "failed": failed})
+            }).collect::<Vec<_>>(),
+        },
         "days": days,
         "events": events.len(),
         "total": total.summary(),
@@ -435,6 +488,68 @@ pub fn render(s: &Value, all: bool) -> String {
             let _ = writeln!(out, "{server:<16}{}", counts.join(", "));
         }
     }
+    let sessions = &s["sessions"];
+    let total = n(&sessions["total"]);
+    if total > 0 {
+        let _ = writeln!(
+            out,
+            "\n{} {total} {}",
+            p.bold("Agent sessions:"),
+            p.dim("(of agents set up with mcp-hub connect), and how many called each server")
+        );
+        for server in list(&sessions["byServer"]) {
+            let called = n(&server["sessions"]);
+            let _ = writeln!(
+                out,
+                "{:<16}{called:>6}{:>6}%",
+                server["server"].as_str().unwrap_or("?"),
+                called * 100 / total,
+            );
+        }
+    }
+    let skills = &s["skills"];
+    let used = list(&skills["used"]);
+    if n(&skills["lists"]) > 0 || !used.is_empty() {
+        let chars = n(&skills["upFrontChars"]);
+        let _ = writeln!(
+            out,
+            "\n{} {} listed to agents, {} {}; up front {} characters, about {} tokens",
+            p.bold("Skills:"),
+            n(&skills["listed"]),
+            n(&skills["lists"]),
+            if n(&skills["lists"]) == 1 {
+                "time"
+            } else {
+                "times"
+            },
+            short(&json!(chars)),
+            short(&json!(chars / 4)),
+        );
+        if !used.is_empty() {
+            let header = format!("{:<40}{:>6}{:>7}{:>7}", "", "loaded", "reads", "failed");
+            let _ = writeln!(out, "{}", p.dim(header));
+        }
+        for u in &used {
+            let name = format!(
+                "{} ({})",
+                u["skill"].as_str().unwrap_or("?"),
+                u["server"].as_str().unwrap_or("?")
+            );
+            let _ = writeln!(
+                out,
+                "{name:<40}{:>6}{:>7}{}",
+                n(&u["gets"]),
+                n(&u["reads"]),
+                failed(&u["failed"], 7)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "Used in this time: {} of {} skills",
+            used.len(),
+            n(&skills["listed"])
+        );
+    }
     let d = &s["definitions"];
     if d.is_object() {
         let up = &d["upFront"];
@@ -557,16 +672,31 @@ mod tests {
         let stats = Stats::open(&dir);
         let call = |tool: &str, ms: u64, outcome: &str, text: u64| {
             json!({"server": "s", "tool": tool, "client": "claude-code/2.1 (cli)", "ms": ms,
-                   "outcome": outcome, "text": text, "skip": null})
+                   "outcome": outcome, "text": text, "skip": null, "session": "a1"})
         };
         stats.record("call", call("a", 10, "ok", 100));
         stats.record("call", call("a", 30, "ok", 300));
         stats.record("call", call("b", 5, "failed", 40));
-        stats.record("list", json!({"client": "codex/1", "skip": ["t3code"]}));
+        stats.record(
+            "list",
+            json!({"client": "codex/1", "skip": ["t3code"], "session": "b2"}),
+        );
         stats.record("stop", json!({"server": "s", "why": "idle"}));
         let listed = json!({"server": "s", "bytes": 900, "bytesBeforeCuts": 5000, "toolsCut": 2});
         stats.record("tools", listed);
         Stats::off().record("call", call("c", 1, "ok", 1));
+        let skill = |method: &str, about: Value| {
+            let mut event = json!({"server": "s", "method": method, "outcome": "ok"});
+            event
+                .as_object_mut()
+                .unwrap()
+                .extend(about.as_object().unwrap().clone());
+            stats.record("skill", event);
+        };
+        skill("skills/list", json!({"skills": 3, "chars": 400}));
+        skill("skills/get", json!({"skill": "x", "file": "SKILL.md"}));
+        skill("resources/read", json!({"skill": "x", "file": "SKILL.md"}));
+        skill("resources/read", json!({"skill": "x", "file": "more.md"}));
 
         let tools = [
             json!({"name": "s__a", "description": "Does a.", "inputSchema": {"type": "object"},
@@ -596,8 +726,20 @@ mod tests {
             s["definitions"]["upFront"],
             json!({"instructionsChars": 13, "nameChars": 8})
         );
+        assert_eq!(
+            s["skills"],
+            json!({"lists": 1, "listed": 3, "upFrontChars": 400, "used": [
+                {"skill": "x", "server": "s", "gets": 1, "reads": 2, "failed": 0}
+            ]})
+        );
+        assert_eq!(
+            s["sessions"],
+            json!({"total": 2, "byServer": [{"server": "s", "sessions": 1}]})
+        );
         let text = render(&s, false);
         assert!(text.contains("3 tool calls (1 failed)"), "{text}");
+        assert!(text.contains("Agent sessions: 2"), "{text}");
+        assert!(text.contains("Used in this time: 1 of 3 skills"), "{text}");
         assert!(
             text.contains("Not called in this time: 1 of 2 tools"),
             "{text}"
