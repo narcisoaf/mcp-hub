@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
 
+use crate::activity::Activity;
+
 const FILE: &str = "events.jsonl";
 /// The file before this one: `events.jsonl` is moved here when it is full.
 const OLD_FILE: &str = "events.1.jsonl";
@@ -82,29 +84,48 @@ impl Log {
     }
 }
 
-/// The record being written. Cheap to clone; one that is off records nothing.
+/// The record being written. Cheap to clone; one that is off records nothing. It also passes
+/// the servers' events on to the activity record, if that is on.
 #[derive(Clone, Default)]
-pub struct Stats(Option<Arc<Mutex<Log>>>);
+pub struct Stats {
+    log: Option<Arc<Mutex<Log>>>,
+    activity: Activity,
+}
 
 impl Stats {
     pub fn off() -> Self {
-        Self(None)
+        Self::default()
     }
 
     /// Record into `dir`. If that cannot be written, the hub runs without a record.
     pub fn open(dir: &Path) -> Self {
         match Log::open(dir) {
-            Ok(log) => Self(Some(Arc::new(Mutex::new(log)))),
+            Ok(log) => Self {
+                log: Some(Arc::new(Mutex::new(log))),
+                activity: Activity::off(),
+            },
             Err(e) => {
                 tracing::warn!("no record for \"mcp-hub stats\": {}: {e}", dir.display());
-                Self(None)
+                Self::off()
             }
         }
     }
 
+    /// Also keep `activity` up to date (see [`crate::activity`]).
+    pub fn with_activity(mut self, activity: Activity) -> Self {
+        self.activity = activity;
+        self
+    }
+
+    /// The activity record this passes events on to.
+    pub fn activity(&self) -> &Activity {
+        &self.activity
+    }
+
     /// Add an event: `fields` is a JSON object, to which the time and `event` are added.
     pub fn record(&self, event: &str, fields: Value) {
-        let Some(log) = &self.0 else { return };
+        self.activity.event(event, &fields);
+        let Some(log) = &self.log else { return };
         let mut line = Map::new();
         line.insert("t".into(), now().into());
         line.insert("ev".into(), event.into());

@@ -136,14 +136,19 @@ impl Client {
     /// Which session an event is from, so that `mcp-hub stats` can count sessions: the random
     /// end of the name `mcp-hub connect` gives it, shortened.
     fn session_tag(&self) -> Option<&str> {
-        let session = self.session.as_deref()?;
-        let random = session.rsplit('.').next().unwrap_or(session);
-        Some(&random[..random.len().min(8)])
+        self.session.as_deref().map(session_tag)
     }
 
     fn skips(&self, upstream: &Upstream) -> bool {
         self.skip.iter().any(|name| name == upstream.name())
     }
+}
+
+/// The tag of `session` in the records: the random end of the name `mcp-hub connect` gives it,
+/// shortened.
+fn session_tag(session: &str) -> &str {
+    let random = session.rsplit('.').next().unwrap_or(session);
+    &random[..random.len().min(8)]
 }
 
 /// The servers an agent asks to leave out, from its request's headers.
@@ -769,6 +774,7 @@ impl Hub {
 
     /// The agent in `session` is done: stop its copies of the `perAgent` servers.
     pub fn end_session(&self, session: &str) {
+        self.stats.activity().session_ended(session_tag(session));
         for upstream in self.upstreams.iter() {
             upstream.end_session(session);
         }
@@ -828,6 +834,7 @@ impl ServerHandler for Hub {
     ) -> Result<ListToolsResult, ErrorData> {
         let (client, started) = (Client::of(&context), Instant::now());
         let (tools, version) = self.tools_for(&client).await;
+        self.stats.activity().seen(client.session_tag());
         self.stats.record(
             "list",
             json!({
@@ -978,20 +985,26 @@ impl ServerHandler for Hub {
         let full_name = request.name.to_string();
         if full_name == DESCRIBE {
             let (client, started) = (Client::of(&context), Instant::now());
-            let text = self.describe(&client, request.arguments.as_ref()).await;
-            self.stats.record(
-                "call",
-                json!({
-                    "server": "hub",
-                    "tool": "describe",
-                    "client": client.name,
-                    "session": client.session_tag(),
-                    "skip": client.skipped(),
-                    "ms": started.elapsed().as_millis() as u64,
-                    "outcome": "ok",
-                    "text": text.chars().count(),
-                }),
+            let activity = self.stats.activity();
+            let call = activity.call(
+                "hub",
+                "describe",
+                client.name.as_deref(),
+                client.session_tag(),
             );
+            let text = self.describe(&client, request.arguments.as_ref()).await;
+            let fields = json!({
+                "server": "hub",
+                "tool": "describe",
+                "client": client.name,
+                "session": client.session_tag(),
+                "skip": client.skipped(),
+                "ms": started.elapsed().as_millis() as u64,
+                "outcome": "ok",
+                "text": text.chars().count(),
+            });
+            call.end(&fields, false);
+            self.stats.record("call", fields);
             let result = CallToolResult::success(vec![ContentBlock::text(text)]);
             return Ok(CallToolResponse::Complete(result));
         }
@@ -1002,6 +1015,12 @@ impl ServerHandler for Hub {
             ));
         };
         let (client, started) = (Client::of(&context), Instant::now());
+        let (name, session) = (client.name.as_deref(), client.session_tag());
+        let call = self
+            .stats
+            .activity()
+            .call(upstream.name(), &tool, name, session);
+        let cancel = context.ct.clone();
         let (mut cut, mut compacted, mut folded) = (None, 0, false);
         let answering = request.input_responses.is_some() || request.request_state.is_some();
         let (outcome, error, response) = if client.skips(upstream) {
@@ -1069,9 +1088,7 @@ impl ServerHandler for Hub {
             }
         };
         let (text, structured) = response.as_ref().map_or((0, 0), sizes);
-        self.stats.record(
-            "call",
-            json!({
+        let fields = json!({
                 "server": upstream.name(),
                 "tool": tool,
                 "client": client.name,
@@ -1086,8 +1103,9 @@ impl ServerHandler for Hub {
                 "compacted": (compacted > 0).then_some(compacted),
                 "folder": folded.then_some(true),
                 "answering": answering.then_some(true),
-            }),
-        );
+        });
+        call.end(&fields, cancel.is_cancelled());
+        self.stats.record("call", fields);
         response
     }
 }

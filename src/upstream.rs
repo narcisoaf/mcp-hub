@@ -912,6 +912,28 @@ impl Upstream {
         );
     }
 
+    /// Whether the upstream is connected right now (a command server: running). Not when it is
+    /// being connected to, or the connection is otherwise busy being changed.
+    pub fn is_connected(&self) -> bool {
+        self.connected()
+    }
+
+    /// How many tools the hub lists for this server, if it knows.
+    pub fn tool_count(&self) -> Option<usize> {
+        self.cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|cached| cached.tools.len())
+    }
+
+    /// Why the server failed, while it counts as failing: from its last failure until it next
+    /// lists its tools or answers a call.
+    pub fn failure(&self) -> Option<String> {
+        let failing = self.failing.lock().unwrap();
+        failing.as_ref().map(|f| f.error.clone())
+    }
+
     /// Whether the upstream is connected right now (a command server: running).
     fn connected(&self) -> bool {
         self.conn

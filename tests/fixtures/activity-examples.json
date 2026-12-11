@@ -1,0 +1,51 @@
+{
+  "_": "The activity record's examples (plans/2026-12-11-monitoring-report.md). Parsed by internal/activity's tests and by @naf-tools/hud-api's: both must accept every one and write the same fields.",
+  "now": [
+    {
+      "v": 1,
+      "writer": "edith-collect",
+      "updated": "2026-12-11T14:02:07Z",
+      "state": "running",
+      "since": "2026-12-11T14:00:03Z",
+      "detail": "3 sites, 41/120 pages",
+      "current": [
+        { "id": "run-812", "kind": "run", "title": "shops", "started": "2026-12-11T14:00:03Z",
+          "progress": { "done": 41, "total": 120 }, "by": "timer" }
+      ],
+      "queue": { "count": 77, "next": [ { "title": "example.org /a", "at": "2026-12-11T14:02:30Z" } ] },
+      "last": { "id": "run-811", "ended": "2026-12-11T13:21:40Z", "outcome": "ok", "summary": "118 pages, 3 changed" },
+      "problems": [ { "key": "site:example.net", "since": "2026-12-10T09:17:00Z", "text": "refused: 403" } ],
+      "controls": [ "pause", "stop" ],
+      "extra": { "jobs": [ { "project": "shops", "sites": 3 } ] }
+    },
+    {
+      "v": 1,
+      "writer": "legion-live",
+      "updated": "2026-12-11T14:02:07Z",
+      "state": "asleep",
+      "since": "2026-12-11T13:40:00Z",
+      "detail": "both browsers asleep",
+      "current": [],
+      "queue": { "count": 0, "next": [] },
+      "last": null,
+      "problems": [],
+      "controls": [],
+      "extra": {}
+    }
+  ],
+  "history": [
+    { "v": 1, "t": "2026-12-11T13:21:40Z", "kind": "run", "id": "run-811", "started": "2026-12-11T13:17:00Z",
+      "ended": "2026-12-11T13:21:40Z", "outcome": "ok", "by": "timer", "counts": { "pages": 118, "changed": 3 },
+      "error": null, "parent": null },
+    { "v": 1, "t": "2026-12-11T13:19:02Z", "kind": "call", "id": "c-1", "started": "2026-12-11T13:19:01Z",
+      "ended": "2026-12-11T13:19:02Z", "outcome": "refused", "by": "agent:claude-code", "counts": {},
+      "error": "Refused: a payment", "parent": "session-9",
+      "extra": { "tool": "click", "browser": "web", "tab": "web:1A2B3C4D", "url": "https://example.org/cart?step=2", "ms": 812 } },
+    { "v": 1, "t": "2026-12-11T13:19:05Z", "kind": "scrape", "id": "s-77", "started": null, "ended": null,
+      "outcome": "blocked", "by": "edith", "counts": { "text": 1840 }, "error": "human check", "parent": null }
+  ],
+  "control": [
+    { "v": 1, "paused": true, "scope": "*", "stop": "run-812", "by": "hud:owner", "at": "2026-12-11T14:02:09Z" },
+    { "v": 1, "paused": false, "scope": "shops/example.org", "by": "owner", "at": "2026-12-11T14:05:00Z" }
+  ]
+}

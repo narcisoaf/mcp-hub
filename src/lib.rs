@@ -1,6 +1,7 @@
 //! mcp-hub: a localhost MCP proxy. One URL for every agent, fanning out to
 //! several upstream MCP servers, with credentials in the OS keyring.
 
+pub mod activity;
 pub mod config;
 pub mod connect;
 pub mod http;

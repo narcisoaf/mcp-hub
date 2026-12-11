@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use mcp_hub::{
     TOKEN_KEY,
+    activity::Activity,
     config::{Auth, Config, Endpoint, config_path, load_config},
     connect, http,
     hub::Hub,
@@ -153,7 +154,11 @@ async fn serve(config: Config, store: SecretStore) -> Result<()> {
         .await
         .with_context(|| format!("cannot listen on 127.0.0.1:{}", config.port))?;
     let token = wait_for_token(&store).await;
-    let stats = Stats::open(&stats::state_dir());
+    let activity = match &config.activity {
+        Some(dir) => Activity::open(dir),
+        None => Activity::off(),
+    };
+    let stats = Stats::open(&stats::state_dir()).with_activity(activity.clone());
     stats.record(
         "hub",
         serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "servers": config.servers.len()}),
@@ -165,6 +170,7 @@ async fn serve(config: Config, store: SecretStore) -> Result<()> {
     for upstream in &upstreams {
         upstream.keep_tools_in(&stats::state_dir().join("tools"));
     }
+    activity.watch(&upstreams);
     let mut hub = Hub::with_stats(upstreams, stats);
     if !config.skills {
         hub = hub.without_own_skill();
@@ -204,6 +210,7 @@ async fn serve(config: Config, store: SecretStore) -> Result<()> {
     http::serve_with(listener, hub.clone(), &token, Some(store), shutdown).await?;
     // All at once: a command server gets a moment to exit before it is killed.
     futures::future::join_all(hub.upstreams().iter().map(|u| u.close())).await;
+    activity.stop();
     tracing::info!("mcp-hub stopped");
     Ok(())
 }
@@ -770,6 +777,9 @@ mod tests {
         let many = (0..100).map(|i| format!("s{i}")).collect();
         let warnings = skill_warnings(&config, &[server("c", many)]);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].starts_with("Agents get 101 skills"), "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("Agents get 101 skills"),
+            "{warnings:?}"
+        );
     }
 }

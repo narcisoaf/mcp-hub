@@ -1,5 +1,7 @@
 //! End to end: a fake upstream MCP server, the hub in front of it, and real MCP clients.
 
+mod common;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -709,6 +711,156 @@ async fn records_what_happens() {
         !record.contains("hunter2") && !record.contains("upstream says no"),
         "{record}"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With the activity record on, the hub's calls and servers end up in it as the format has
+/// them, without arguments, results or sessions; calls in flight show in `now.json`.
+#[tokio::test]
+async fn writes_the_activity_record() {
+    use common::activity::{check_now, history};
+    use mcp_hub::{activity::Activity, stats::Stats};
+    let dir = std::env::temp_dir().join(format!("mcp-hub-activity-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let activity = Activity::open(&dir);
+    let stats = Stats::off().with_activity(activity.clone());
+    let config = parse_config(
+        &json!({"servers": {
+            "fake": {"url": format!("http://127.0.0.1:{}/mcp", start_fake(Fake::default()).await)},
+            "gone": {"url": "http://127.0.0.1:9/mcp"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let upstreams: Vec<_> = config
+        .servers
+        .iter()
+        .map(|s| Upstream::with(s.clone(), store.clone(), Timings::default(), stats.clone()))
+        .collect();
+    activity.watch(&upstreams);
+    let hub = Hub::with_stats(upstreams, stats);
+    let listener = http::bind(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { http::serve(listener, hub, TOKEN, CancellationToken::new()).await });
+
+    let (agent, bridge) = tokio::io::duplex(1 << 16);
+    let (input, output) = tokio::io::split(bridge);
+    tokio::spawn(mcp_hub::connect::run(
+        port,
+        store,
+        Vec::new(),
+        input,
+        output,
+    ));
+    let client = mcp_hub::upstream::client_info().serve(agent).await.unwrap();
+    client.list_all_tools().await.unwrap();
+    let mut params = CallToolRequestParams::new("fake__echo");
+    params.arguments = Some(json!({"secret": "hunter2"}).as_object().unwrap().clone());
+    client.call_tool(params).await.unwrap();
+    let _ = client
+        .call_tool(CallToolRequestParams::new("fake__fail"))
+        .await;
+    client
+        .call_tool(CallToolRequestParams::new("gone__x"))
+        .await
+        .unwrap();
+
+    // A call that takes a while is in now.json while it runs.
+    let peer = client.peer().clone();
+    let slow = tokio::spawn(async move {
+        let mut params = CallToolRequestParams::new("fake__sleep");
+        params.arguments = Some(json!({"ms": 2500}).as_object().unwrap().clone());
+        peer.call_tool(params).await.unwrap();
+    });
+    let read = || -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("now.json")).ok()?).ok()
+    };
+    let mut seen = None;
+    for _ in 0..40 {
+        if let Some(now) = read().filter(|n| n["current"].as_array().is_some_and(|c| !c.is_empty()))
+        {
+            seen = Some(now);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let now = seen.expect("the slow call in now.json");
+    let now = check_now(&now);
+    assert_eq!(now.current[0].title, "fake__sleep");
+    assert_eq!(now.current[0].by.as_deref(), Some("agent:mcp-hub"));
+    slow.await.unwrap();
+
+    let lines = history(&dir);
+    let calls: Vec<_> = lines.iter().filter(|l| l["kind"] == "call").collect();
+    let summary: Vec<_> = calls
+        .iter()
+        .map(|l| {
+            (
+                l["extra"]["tool"].as_str().unwrap(),
+                l["outcome"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("echo", "ok"),
+            ("fail", "error"),
+            ("x", "error"),
+            ("sleep", "ok")
+        ]
+    );
+    assert_eq!(calls[1]["error"], "code -32602");
+    assert!(calls[0]["extra"]["text"].as_u64() > Some(0), "{}", calls[0]);
+    let servers: Vec<_> = lines.iter().filter(|l| l["kind"] == "server").collect();
+    assert!(
+        servers
+            .iter()
+            .any(|l| l["extra"]["server"] == "fake" && l["outcome"] == "ok")
+    );
+    assert!(
+        servers
+            .iter()
+            .any(|l| l["extra"]["server"] == "gone" && l["outcome"] == "failed")
+    );
+    let text = std::fs::read_to_string(dir.join("history.jsonl")).unwrap();
+    assert!(
+        !text.contains("hunter2")
+            && !text.contains("upstream says no")
+            && !text.contains("session"),
+        "{text}"
+    );
+
+    // The server that failed is a problem; the other is connected, with its tools.
+    let mut now = None;
+    for _ in 0..40 {
+        now = read().filter(|n| n["extra"]["callsLastHour"] == 4);
+        if now.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let now = now.expect("now.json after the calls");
+    let typed = check_now(&now);
+    assert!(typed.current.is_empty());
+    assert_eq!(typed.problems.len(), 1, "{now}");
+    assert_eq!(typed.problems[0].key, "server:gone");
+    let fake = &now["extra"]["servers"][0];
+    assert_eq!(
+        (&fake["name"], &fake["state"]),
+        (&json!("fake"), &json!("connected"))
+    );
+    assert!(fake["tools"].as_u64() > Some(0), "{now}");
+    assert!(typed.detail.starts_with("2 servers, "), "{}", typed.detail);
+    assert!(
+        !std::fs::read_to_string(dir.join("now.json"))
+            .unwrap()
+            .contains("hunter2")
+    );
+    client.cancel().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

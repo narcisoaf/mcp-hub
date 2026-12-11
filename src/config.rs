@@ -16,6 +16,8 @@ pub struct Config {
     pub servers: Vec<ServerConfig>,
     /// Serve the hub's own skill (how to set it up), and by default the servers' skills.
     pub skills: bool,
+    /// Where to write the activity record ([`crate::activity`]), if anywhere: an existing folder.
+    pub activity: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,8 +154,15 @@ struct RawConfig {
     compact_results: Option<bool>,
     /// The hub's own skill, and each server's unless it says otherwise.
     skills: Option<bool>,
+    activity: Option<RawActivity>,
     #[serde(default)]
     servers: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawActivity {
+    dir: String,
 }
 
 #[derive(Deserialize)]
@@ -314,6 +323,10 @@ pub fn parse_config(text: &str) -> Result<Config> {
         max => Ok(max),
     };
     let default_max_result = max_result("", raw.max_result)?;
+    let activity = match raw.activity {
+        Some(a) if !a.dir.starts_with('/') => bail!("activity.dir: expected an absolute path"),
+        a => a.map(|a| PathBuf::from(a.dir)),
+    };
 
     let mut servers = Vec::new();
     for (name, value) in raw.servers {
@@ -428,6 +441,7 @@ pub fn parse_config(text: &str) -> Result<Config> {
         login_port,
         servers,
         skills: raw.skills.unwrap_or(true),
+        activity,
     })
 }
 
@@ -584,6 +598,17 @@ mod tests {
         assert_eq!(off, (false, vec![false, false]));
         let back = r#"{"skills":false,"servers":{"a":{"url":"https://a/","skills":true}}}"#;
         assert_eq!(skills(back), (false, vec![true]));
+    }
+
+    #[test]
+    fn activity() {
+        assert_eq!(parse_config("{}").unwrap().activity, None);
+        let on = parse_config(r#"{"activity":{"dir":"/var/lib/arc/activity/mcp-hub"}}"#);
+        let dir = on.unwrap().activity.unwrap();
+        assert_eq!(dir, PathBuf::from("/var/lib/arc/activity/mcp-hub"));
+        assert!(parse_config(r#"{"activity":{"dir":"relative"}}"#).is_err());
+        assert!(parse_config(r#"{"activity":{"dir":"/x","other":1}}"#).is_err());
+        assert!(parse_config(r#"{"activity":{}}"#).is_err());
     }
 
     #[test]

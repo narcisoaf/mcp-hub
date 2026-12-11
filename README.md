@@ -616,6 +616,38 @@ messages; never the arguments of a call or what it returned. Nothing is sent
 anywhere. It is kept to about 8 MB (some 50,000 events), the oldest half
 dropped when full; delete the directory to start over.
 
+### Activity record
+
+The hub can also say what it is doing right now, for a dashboard or a status
+page to read, in the activity record's format: two files in a folder you name
+in the config:
+
+```json
+"activity": {"dir": "/var/lib/arc/activity/mcp-hub"}
+```
+
+It is off without that key. The folder must exist and be writable by the
+hub: the hub never creates it (whoever reads it sets it up, with the
+permissions that decide who may read it).
+
+- `now.json`, rewritten (to a temporary file, then renamed) on every change and
+  at most every 2 seconds: the calls in flight (server, tool, the agent's name,
+  when they started), "N servers, M tools", one problem per server that failed
+  or disconnected (`server:<name>`, with its error), the last call, and in
+  `extra` the hub's version and pid, each server's state, the agent sessions
+  active in the last 30 minutes, the calls in flight and in the last hour, the
+  hub's memory (RSS) and its cgroup's against its limit.
+- `history.jsonl`: one line per call (`kind` "call": when, how long, ok, error
+  or cancelled, the agent's name, the server, tool and result sizes) and per
+  server connect, stop and failure (`kind` "server"). The file is opened,
+  appended to and closed for each line.
+
+Like the record above, they hold names, sizes, durations, outcomes and the
+hub's error messages; never a call's arguments or result, and never a session's
+id. Both files are readable by everyone (0644, whatever the hub's umask): the
+folder's permissions decide who reads them. When the hub stops it writes
+state "off".
+
 ### Troubleshooting
 
 - **Agent shows no hub tools**: `mcp-hub check`. No answer means the service is
@@ -654,6 +686,7 @@ dropped when full; delete the directory to start over.
 - Config: `~/.config/mcp-hub/config.json` (example: `config.example.json`)
 - Binary: `~/.local/bin/mcp-hub` (installer) or `~/.cargo/bin/mcp-hub` (from source)
 - Record for `mcp-hub stats`: `~/.local/state/mcp-hub/events.jsonl`
+- Activity record, when the config names a folder: `now.json`, `history.jsonl` there
 - Results too large to pass on whole: `~/.local/state/mcp-hub/results/` (kept an hour)
 - Each server's last tool list, for a restarted hub: `~/.local/state/mcp-hub/tools/`
 - Service, Linux: `~/.config/systemd/user/mcp-hub.service`, generated from `systemd/`
@@ -663,6 +696,7 @@ dropped when full; delete the directory to start over.
   `src/connect.rs` (what agents run to reach the hub),
   `src/upstream.rs` (HTTP and stdio upstreams), `src/oauth.rs`, `src/login.rs`,
   `src/secrets.rs` (keyring), `src/stats.rs` (the record and `mcp-hub stats`),
+  `src/activity.rs` (the activity record),
   `src/results.rs` (`maxResult`, `compactResults`), `src/skill.rs` (the hub's own skill)
 
 ## Security model
@@ -684,6 +718,9 @@ dropped when full; delete the directory to start over.
 - The record for `mcp-hub stats` says which tools were called, when and by which
   agent, not with what or what came back; it stays on this machine, in a
   directory only you can read.
+- The activity record, when it is on, says the same without the session ids,
+  in files anyone may read: put its folder where only those who should see it
+  can reach it.
 - A result larger than `maxResult` is written to a file in that same directory
   for the agent to read, and deleted after an hour.
 - The hub token only grants access to this localhost endpoint. Agents set up
