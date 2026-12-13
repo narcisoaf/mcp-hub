@@ -130,6 +130,8 @@ impl Endpoint {
                     error: report.tools.err(),
                     protocol: report.protocol,
                     skills: report.skills,
+                    unlisted: report.unlisted,
+                    missing: report.missing,
                 })
                 .collect();
             let body = serde_json::to_vec(&servers).unwrap_or_default();
@@ -282,6 +284,12 @@ pub struct ServerStatus {
     /// The names of its skills, if the hub passes them on. Not from hubs before 0.10.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    /// Tools it offers that its `tools` in the config leaves out. Not from hubs before 0.11.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted: Vec<String>,
+    /// Tools the config names (in `tools` or `fixedArgs`) that it does not offer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 /// Ask the hub on `port` how its servers are. `None` if no hub that can answer this runs

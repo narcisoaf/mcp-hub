@@ -1,5 +1,7 @@
 //! Secrets in the OS keyring: the Secret Service (GNOME keyring) on Linux, the
-//! login Keychain on macOS. An in-memory variant serves tests.
+//! login Keychain on macOS. Where there is no keyring (a system service), in a folder
+//! instead, one file per key, named after the key: set `MCP_HUB_SECRETS_DIR`. An in-memory
+//! variant serves tests.
 //!
 //! Keys used: `hub:inbound-token`, `<server>:oauth` (OAuth credentials),
 //! `<server>:bearer` (static tokens) and `<server>:env:<VAR>` (`secretEnv` values).
@@ -9,14 +11,22 @@
 //! again for every new binary, which each update is.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, bail};
 use serde::{Serialize, de::DeserializeOwned};
 
+pub use files::read as read_secret_file;
+
+/// Names the folder of a file store, which then takes the keyring's place.
+pub const SECRETS_DIR_ENV: &str = "MCP_HUB_SECRETS_DIR";
+
 #[derive(Clone)]
 pub enum SecretStore {
     Os,
+    /// One file per key in this folder.
+    Files(PathBuf),
     Memory(Arc<Mutex<HashMap<String, String>>>),
 }
 
@@ -38,6 +48,39 @@ impl SecretStore {
         SecretStore::Os
     }
 
+    /// The file store `MCP_HUB_SECRETS_DIR` names, or else the keyring.
+    pub fn from_env() -> Result<Self> {
+        match std::env::var_os(SECRETS_DIR_ENV) {
+            Some(dir) if !dir.is_empty() => Self::files(PathBuf::from(dir)),
+            _ => Ok(Self::os()),
+        }
+    }
+
+    pub fn files(dir: PathBuf) -> Result<Self> {
+        if !dir.is_absolute() {
+            bail!("{SECRETS_DIR_ENV}: expected an absolute path");
+        }
+        Ok(SecretStore::Files(dir))
+    }
+
+    /// For a file store: that its folder and files can be trusted (see [`files::check_all`]).
+    pub fn check(&self) -> Result<()> {
+        match self {
+            SecretStore::Files(dir) => files::check_all(dir),
+            _ => Ok(()),
+        }
+    }
+
+    /// Where the secrets are, to tell the user.
+    pub fn describe(&self) -> String {
+        match self {
+            SecretStore::Os if cfg!(target_os = "macos") => "the login Keychain".into(),
+            SecretStore::Os => "the keyring".into(),
+            SecretStore::Files(dir) => format!("{}", dir.display()),
+            SecretStore::Memory(_) => "memory".into(),
+        }
+    }
+
     pub fn memory() -> Self {
         SecretStore::Memory(Arc::default())
     }
@@ -46,6 +89,7 @@ impl SecretStore {
         check_key(key)?;
         match self {
             SecretStore::Os => os::get(key).await,
+            SecretStore::Files(dir) => files::get(dir, key),
             SecretStore::Memory(m) => Ok(m.lock().unwrap().get(key).cloned()),
         }
     }
@@ -54,6 +98,7 @@ impl SecretStore {
         check_key(key)?;
         match self {
             SecretStore::Os => os::set(key, value).await,
+            SecretStore::Files(dir) => files::set(dir, key, value),
             SecretStore::Memory(m) => {
                 m.lock().unwrap().insert(key.to_owned(), value.to_owned());
                 Ok(())
@@ -66,6 +111,7 @@ impl SecretStore {
         check_key(key)?;
         match self {
             SecretStore::Os => os::delete(key).await,
+            SecretStore::Files(dir) => files::delete(dir, key),
             SecretStore::Memory(m) => {
                 m.lock().unwrap().remove(key);
                 Ok(())
@@ -82,6 +128,163 @@ impl SecretStore {
 
     pub async fn set_json<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
         self.set(key, &serde_json::to_string(value)?).await
+    }
+}
+
+/// One file per key, named after the key (keys have no "/"). A file may hold a trailing
+/// newline, which is not part of the secret.
+///
+/// Files and their folder are checked on every read: a file that others may write to, or a
+/// folder anyone may write to, is refused; a file anyone may read gets a warning. Writes go
+/// to a new file renamed over the old one, so a reader never sees half a token; the file
+/// keeps its group and its mode (at most 0640), and a new file is 0600.
+mod files {
+    use std::collections::HashSet;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{ErrorKind, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use anyhow::{Context, Result, bail};
+
+    fn check_dir(dir: &Path) -> Result<()> {
+        let meta =
+            fs::metadata(dir).with_context(|| format!("secrets folder {}", dir.display()))?;
+        if !meta.is_dir() {
+            bail!("secrets folder {} is not a folder", dir.display());
+        }
+        if meta.mode() & 0o002 != 0 {
+            bail!(
+                "secrets folder {} is writable by anyone; make it 0700 or 0750",
+                dir.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses a file that others than its owner may change; warns, once per file, about
+    /// one anyone may read.
+    fn check_file(path: &Path, meta: &fs::Metadata) -> Result<()> {
+        if !meta.is_file() {
+            bail!("{} is not a file", path.display());
+        }
+        let mode = meta.mode() & 0o777;
+        if mode & 0o022 != 0 {
+            bail!(
+                "{} is writable by others than its owner (mode {mode:04o}); make it 0600 or 0640",
+                path.display()
+            );
+        }
+        if mode & 0o004 != 0 {
+            static WARNED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+            let mut warned = WARNED.lock().unwrap();
+            if warned.get_or_insert_default().insert(path.to_owned()) {
+                tracing::warn!(
+                    "{} can be read by anyone (mode {mode:04o}); make it 0600 or 0640",
+                    path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn content(path: &Path, bytes: Vec<u8>) -> Result<String> {
+        let text =
+            String::from_utf8(bytes).with_context(|| format!("{} is not UTF-8", path.display()))?;
+        Ok(text.trim_end_matches(['\n', '\r']).to_owned())
+    }
+
+    /// A secret kept in a file of its own (`bearerFile`, `envFiles`), checked like the
+    /// store's files. Read fresh every time, so a new token is taken without a restart.
+    pub fn read(path: &Path) -> Result<String> {
+        let mut file =
+            File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
+        check_file(path, &file.metadata()?)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let secret = content(path, bytes)?;
+        if secret.is_empty() {
+            bail!("{} is empty", path.display());
+        }
+        Ok(secret)
+    }
+
+    /// The folder and every file in it, for startup, so a mistake shows before a secret is
+    /// needed. Files whose names are not keys (a `README`, an editor's leftovers) are let be.
+    pub fn check_all(dir: &Path) -> Result<()> {
+        check_dir(dir)?;
+        for entry in fs::read_dir(dir).with_context(|| format!("cannot list {}", dir.display()))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(key) = name.to_str() else { continue };
+            if super::check_key(key).is_err() {
+                continue;
+            }
+            check_file(&entry.path(), &fs::metadata(entry.path())?)?;
+        }
+        Ok(())
+    }
+
+    pub fn get(dir: &Path, key: &str) -> Result<Option<String>> {
+        check_dir(dir)?;
+        let path = dir.join(key);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+        };
+        check_file(&path, &file.metadata()?)?;
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let secret = content(&path, bytes)?;
+        Ok((!secret.is_empty()).then_some(secret))
+    }
+
+    pub fn set(dir: &Path, key: &str, value: &str) -> Result<()> {
+        check_dir(dir)?;
+        let path = dir.join(key);
+        let old = fs::metadata(&path).ok();
+        let mode = old.as_ref().map_or(0o600, |m| m.mode() & 0o640);
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{key}.{}-{n}.tmp", std::process::id()));
+        let write = || -> Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            if let Some(old) = &old {
+                // Only works if this user is in the group; else the file stays in its own.
+                let _ = std::os::unix::fs::fchown(&file, None, Some(old.gid()));
+            }
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            file.write_all(value.as_bytes())?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            // So the rename itself survives a crash.
+            File::open(dir)?.sync_all()?;
+            Ok(())
+        };
+        write().map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            e.context(format!("cannot write {}", path.display()))
+        })
+    }
+
+    pub fn delete(dir: &Path, key: &str) -> Result<()> {
+        let path = dir.join(key);
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("cannot delete {}", path.display()))
+            }
+            _ => Ok(()),
+        }
     }
 }
 

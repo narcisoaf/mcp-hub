@@ -27,7 +27,7 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
         "The hub",
         &[
             ("serve", "run the proxy on http://127.0.0.1:<port>/mcp"),
-            ("status", "ask every upstream server for its tools"),
+            ("status [--json]", "ask every upstream server for its tools"),
             (
                 "check [--wait N]",
                 "whether the hub answers on its port, waiting up to N seconds",
@@ -117,6 +117,11 @@ fn usage(p: Paint) -> String {
         p.bold("Config:"),
         config_path().display()
     ));
+    if let Ok(store) = SecretStore::from_env()
+        && matches!(store, SecretStore::Files(_))
+    {
+        out.push_str(&format!("\n{} {}", p.bold("Secrets:"), store.describe()));
+    }
     out
 }
 
@@ -135,9 +140,10 @@ async fn wait_for_token(store: &SecretStore) -> String {
         let problem =
             match tokio::time::timeout(Duration::from_secs(120), store.get(TOKEN_KEY)).await {
                 Ok(Ok(Some(token))) => return token,
-                Ok(Ok(None)) => {
-                    "no inbound token in the keyring yet (run \"mcp-hub token\")".to_owned()
-                }
+                Ok(Ok(None)) => format!(
+                    "no inbound token in {} yet (run \"mcp-hub token\")",
+                    store.describe()
+                ),
                 Ok(Err(e)) => format!("{e:#}"),
                 Err(_) => "keyring did not answer (locked?)".to_owned(),
             };
@@ -150,6 +156,7 @@ async fn wait_for_token(store: &SecretStore) -> String {
 }
 
 async fn serve(config: Config, store: SecretStore) -> Result<()> {
+    store.check()?;
     let listener = http::bind(config.port)
         .await
         .with_context(|| format!("cannot listen on 127.0.0.1:{}", config.port))?;
@@ -278,81 +285,98 @@ fn status_summary(p: Paint, results: &[Result<usize, String>]) -> String {
 
 /// `mcp-hub status`: asked of the running hub, which has the servers' credentials at hand;
 /// only if none runs does this connect to each server itself (and read each one's
-/// credentials from the keyring).
-async fn status(config: Config, store: SecretStore) -> Result<bool> {
+/// credentials from the keyring). With `--json`, the servers' states as JSON, for scripts.
+async fn status(config: Config, store: SecretStore, as_json: bool) -> Result<bool> {
     let p = ui::out();
     let asked = match store.get(TOKEN_KEY).await? {
         Some(token) => http::status(config.port, &token).await,
         None => Ok(None),
     };
-    let mut results = Vec::new();
     let note = |plain: String, styled: String| {
-        println!("{}", if p.on { styled } else { plain });
-    };
-    match asked {
-        Ok(Some(servers)) => {
-            let width = servers.iter().map(|s| s.name.len()).max().unwrap_or(0);
-            for server in &servers {
-                let result = match (server.tools, &server.error) {
-                    (Some(tools), _) => Ok(tools),
-                    (None, error) => Err(error.clone().unwrap_or_else(|| "no answer".into())),
-                };
-                let protocol = server.protocol.as_deref();
-                let skills = server.skills.as_ref().map(Vec::len);
-                let line = status_line(p, width, &server.name, &result, protocol, skills);
-                println!("{line}");
-                results.push(result);
-            }
-            for warning in skill_warnings(&config, &servers) {
-                note(warning.clone(), format!("\n{}{warning}", p.warn("")));
-            }
-            let running: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
-            let configured: Vec<_> = config.servers.iter().map(|s| s.name.as_str()).collect();
-            if running != configured {
-                let restart = update::start_command();
-                note(
-                    format!(
-                        "The config changed since the hub started: restart it to apply ({restart})."
-                    ),
-                    format!(
-                        "\n{}The config changed since the hub started. To apply it, restart it:\n    {}",
-                        p.warn(""),
-                        p.cyan(restart)
-                    ),
-                );
-            }
+        if !as_json {
+            println!("{}", if p.on { styled } else { plain });
         }
-        Ok(None) => note(
-            "(No hub running that can say: asking each server from here.)".into(),
-            format!(
-                "{}No hub running: asking each server from here.\n",
-                p.warn("")
-            ),
-        ),
-        Err(e) => note(
-            format!("({e:#}: asking each server from here.)"),
-            format!("{}{e:#}: asking each server from here.\n", p.warn("")),
-        ),
+    };
+    let servers = match asked {
+        Ok(Some(servers)) => Some(servers),
+        Ok(None) => {
+            note(
+                "(No hub running that can say: asking each server from here.)".into(),
+                format!(
+                    "{}No hub running: asking each server from here.\n",
+                    p.warn("")
+                ),
+            );
+            None
+        }
+        Err(e) => {
+            note(
+                format!("({e:#}: asking each server from here.)"),
+                format!("{}{e:#}: asking each server from here.\n", p.warn("")),
+            );
+            None
+        }
+    };
+    let from_hub = servers.is_some();
+    let servers = match servers {
+        Some(servers) => servers,
+        None => {
+            let mut servers = Vec::new();
+            for upstream in upstreams(&config, &store) {
+                let listed = upstream.list_tools().await;
+                let (tools, unlisted, missing) =
+                    mcp_hub::hub::tool_report(&upstream.server, listed);
+                servers.push(http::ServerStatus {
+                    name: upstream.name().to_owned(),
+                    tools: tools.as_ref().ok().copied(),
+                    error: tools.err(),
+                    protocol: upstream.protocol(),
+                    skills: None,
+                    unlisted,
+                    missing,
+                });
+                upstream.close().await;
+            }
+            servers
+        }
+    };
+    let result = |server: &http::ServerStatus| match (server.tools, &server.error) {
+        (Some(tools), _) => Ok(tools),
+        (None, error) => Err(error.clone().unwrap_or_else(|| "no answer".into())),
+    };
+    let results: Vec<_> = servers.iter().map(result).collect();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&servers)?);
+        return Ok(results.iter().all(Result::is_ok));
     }
-    if results.is_empty() {
-        let width = config
-            .servers
-            .iter()
-            .map(|s| s.name.len())
-            .max()
-            .unwrap_or(0);
-        for upstream in upstreams(&config, &store) {
-            let result = upstream
-                .list_tools()
-                .await
-                .map(|tools| tools.len())
-                .map_err(|e| e.to_string());
-            let protocol = upstream.protocol();
-            let protocol = protocol.as_deref();
-            let line = status_line(p, width, upstream.name(), &result, protocol, None);
-            println!("{line}");
-            results.push(result);
-            upstream.close().await;
+    let width = servers.iter().map(|s| s.name.len()).max().unwrap_or(0);
+    for (server, result) in servers.iter().zip(&results) {
+        let protocol = server.protocol.as_deref();
+        let skills = server.skills.as_ref().map(Vec::len);
+        let line = status_line(p, width, &server.name, result, protocol, skills);
+        println!("{line}");
+    }
+    for warning in tool_warnings(&servers) {
+        note(warning.clone(), format!("\n{}{warning}", p.warn("")));
+    }
+    if from_hub {
+        for warning in skill_warnings(&config, &servers) {
+            note(warning.clone(), format!("\n{}{warning}", p.warn("")));
+        }
+        let running: Vec<_> = servers.iter().map(|s| s.name.as_str()).collect();
+        let configured: Vec<_> = config.servers.iter().map(|s| s.name.as_str()).collect();
+        if running != configured {
+            let restart = update::start_command();
+            note(
+                format!(
+                    "The config changed since the hub started: restart it to apply ({restart})."
+                ),
+                format!(
+                    "\n{}The config changed since the hub started. To apply it, restart it:\n    {}",
+                    p.warn(""),
+                    p.cyan(restart)
+                ),
+            );
         }
     }
     let instructions = mcp_hub::hub::instructions_of(config.servers.iter())
@@ -370,6 +394,32 @@ async fn status(config: Config, store: SecretStore) -> Result<bool> {
         println!("{}", status_summary(p, &results));
     }
     Ok(results.iter().all(Result::is_ok))
+}
+
+/// What differs between the tools a server offers and those its config names: tools its
+/// `tools` leaves out (a new one is never let through on its own), and tools the config
+/// names that it does not offer (a typo, or one it renamed or dropped).
+fn tool_warnings(servers: &[http::ServerStatus]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for server in servers {
+        if !server.unlisted.is_empty() {
+            let n = server.unlisted.len();
+            warnings.push(format!(
+                "{} offers {n} {} that its \"tools\" leaves out: {}.",
+                server.name,
+                tools(n),
+                server.unlisted.join(", ")
+            ));
+        }
+        if !server.missing.is_empty() {
+            warnings.push(format!(
+                "{} does not offer {}, which its config names.",
+                server.name,
+                server.missing.join(", ")
+            ));
+        }
+    }
+    warnings
 }
 
 /// What is wrong with the skills agents get, as the running hub listed them: a name two
@@ -533,6 +583,12 @@ async fn set_token(
     var: Option<&str>,
 ) -> Result<()> {
     let server = config.server(name)?;
+    if let Auth::BearerFile(path) = &server.auth {
+        bail!(
+            "{name} reads its token from {} (\"bearerFile\"): put a new one there",
+            path.display()
+        );
+    }
     let secret_env = match &server.endpoint {
         Endpoint::Stdio(stdio) => stdio.secret_env.as_slice(),
         Endpoint::Http(_) => &[],
@@ -607,7 +663,7 @@ async fn logout(config: Config, store: SecretStore, name: &str) -> Result<()> {
 }
 
 async fn run(args: &[String]) -> Result<ExitCode> {
-    let store = SecretStore::os();
+    let store = SecretStore::from_env()?;
     let arg = args.get(1).map(String::as_str);
     if let [cmd, name, var] = args
         && cmd == "set-token"
@@ -632,8 +688,8 @@ async fn run(args: &[String]) -> Result<ExitCode> {
         (Some("login"), Some(name)) => login(&load_config()?, &store, name).await?,
         (Some("logout"), Some(name)) => logout(load_config()?, store, name).await?,
         (Some("set-token"), Some(name)) => set_token(load_config()?, store, name, None).await?,
-        (Some("status"), None) => {
-            if !status(load_config()?, store).await? {
+        (Some("status"), None | Some("--json")) => {
+            if !status(load_config()?, store, arg.is_some()).await? {
                 return Ok(ExitCode::FAILURE);
             }
         }
@@ -762,6 +818,8 @@ mod tests {
             error: None,
             protocol: None,
             skills: Some(skills),
+            unlisted: Vec::new(),
+            missing: Vec::new(),
         };
         let servers = [
             server("a", vec!["deploy".into(), "mcp-hub".into()]),

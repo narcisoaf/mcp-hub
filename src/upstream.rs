@@ -498,11 +498,13 @@ impl Upstream {
     fn fingerprint(&self) -> String {
         let s = &self.server;
         let about = format!(
-            "{} {:?} {:?} {:?}",
+            "{} {:?} {:?} {:?} {:?} {:?}",
             env!("CARGO_PKG_VERSION"),
             s.endpoint,
             s.auth,
-            s.max_description
+            s.max_description,
+            s.tools,
+            s.fixed_args
         );
         let digest = <sha2::Sha256 as sha2::Digest>::digest(about.as_bytes());
         digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -705,6 +707,11 @@ impl Upstream {
             };
             cmd.env(var, value);
         }
+        for (var, path) in &stdio.env_files {
+            let value = crate::secrets::read_secret_file(path)
+                .map_err(|e| UpstreamError::Other(format!("envFiles.{var}: {e:#}")))?;
+            cmd.env(var, value);
+        }
         // Its own process group, so that killing it also stops anything it started (npx, uvx).
         let mut cmd = process_wrap::tokio::CommandWrap::from(cmd);
         cmd.wrap(process_wrap::tokio::ProcessGroup::leader());
@@ -759,12 +766,19 @@ impl Upstream {
                     .serve_with_lifecycle(transport, lifecycle)
                     .await
             }
-            Auth::Bearer => {
-                let token = self
-                    .store
-                    .get(&format!("{name}:bearer"))
-                    .await
-                    .map_err(|e| other(&e))?;
+            Auth::Bearer | Auth::BearerFile(_) => {
+                let token = match &self.server.auth {
+                    // Read fresh on every connect, so a new token is taken without a restart.
+                    Auth::BearerFile(path) => Some(
+                        crate::secrets::read_secret_file(path)
+                            .map_err(|e| UpstreamError::Other(format!("bearerFile: {e:#}")))?,
+                    ),
+                    _ => self
+                        .store
+                        .get(&format!("{name}:bearer"))
+                        .await
+                        .map_err(|e| other(&e))?,
+                };
                 let Some(token) = token else {
                     return Err(UpstreamError::NeedsLogin(format!(
                         "no token stored, run \"mcp-hub set-token {name}\""
@@ -1009,7 +1023,7 @@ impl Upstream {
             let error = match listing {
                 Ok(Ok(tools)) => {
                     self.succeeded();
-                    let listed = hub_tools(self.name(), &tools, self.server.max_description);
+                    let listed = hub_tools(&self.server, &tools).map_err(UpstreamError::Other)?;
                     let size =
                         |tools: &[Tool]| serde_json::to_vec(tools).map_or(0, |json| json.len());
                     self.stats.record(

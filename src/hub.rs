@@ -17,7 +17,7 @@ use rmcp::{
     },
     service::RequestContext,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::stats::Stats;
 use crate::upstream::{Caller, Upstream, UpstreamError};
@@ -246,14 +246,23 @@ pub(crate) struct Listed {
     pub full: HashMap<String, Vec<(String, String)>>,
 }
 
-/// An upstream's tools under their hub names, without those whose name agents would reject,
-/// and with descriptions cut to `max_description` characters.
-pub(crate) fn hub_tools(server: &str, tools: &[Tool], max_description: Option<usize>) -> Listed {
+/// An upstream's tools under their hub names: only those its `tools` lets through, without
+/// those whose name agents would reject, without the arguments `fixedArgs` sets, and with
+/// descriptions cut to `maxDescription` characters. Fails if a schema cannot be cleanly
+/// rid of a fixed argument: better no tools than ones that ask agents for it.
+pub(crate) fn hub_tools(
+    config: &crate::config::ServerConfig,
+    tools: &[Tool],
+) -> Result<Listed, String> {
+    let server = config.name.as_str();
     let mut listed = Listed {
         tools: Vec::with_capacity(tools.len()),
         full: HashMap::new(),
     };
     for tool in tools {
+        if !config.allows(&tool.name) {
+            continue;
+        }
         let name = format!("{server}{SEP}{}", tool.name);
         if !usable_tool_name(&name) {
             tracing::warn!(
@@ -262,8 +271,12 @@ pub(crate) fn hub_tools(server: &str, tools: &[Tool], max_description: Option<us
             );
             continue;
         }
-        let mut tool = tool.clone();
-        if let Some(max) = max_description {
+        let mut tool = match config.fixed_args.get(tool.name.as_ref()) {
+            Some(fixed) => without_fixed_arguments(tool, fixed)
+                .map_err(|e| format!("fixedArgs.{}: {e}", tool.name))?,
+            None => tool.clone(),
+        };
+        if let Some(max) = config.max_description {
             let mut full = Vec::new();
             if let Some(text) = &mut tool.description
                 && let Some(short) = cut(text, max, &name)
@@ -284,7 +297,105 @@ pub(crate) fn hub_tools(server: &str, tools: &[Tool], max_description: Option<us
         tool.name = name.into();
         listed.tools.push(tool);
     }
-    listed
+    Ok(listed)
+}
+
+/// From a server's tools, under their own names: how many agents get (or why the server
+/// could not say), the tools it offers that its `tools` leaves out, and the tools the config
+/// names (in `tools` or `fixedArgs`) that it does not offer.
+pub fn tool_report(
+    config: &crate::config::ServerConfig,
+    listed: Result<Vec<Tool>, UpstreamError>,
+) -> (Result<usize, String>, Vec<String>, Vec<String>) {
+    let tools = match listed {
+        Ok(tools) => tools,
+        Err(e) => return (Err(e.to_string()), Vec::new(), Vec::new()),
+    };
+    let unlisted: Vec<String> = tools
+        .iter()
+        .filter(|t| !config.allows(&t.name))
+        .map(|t| t.name.to_string())
+        .collect();
+    let mut missing = Vec::new();
+    for name in config
+        .tools
+        .iter()
+        .flatten()
+        .chain(config.fixed_args.keys())
+    {
+        if !tools.iter().any(|t| t.name == name.as_str()) && !missing.contains(name) {
+            missing.push(name.clone());
+        }
+    }
+    (Ok(tools.len() - unlisted.len()), unlisted, missing)
+}
+
+/// Schema keywords next to which removing a property may change what the schema means, or
+/// leave the argument asked for elsewhere.
+const UNEDITABLE: &[&str] = &[
+    "$ref",
+    "$dynamicRef",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "if",
+    "then",
+    "else",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "patternProperties",
+];
+
+/// `tool` without the arguments the hub sets (or removes) on every call.
+fn without_fixed_arguments(tool: &Tool, fixed: &Map<String, Value>) -> Result<Tool, String> {
+    let schema = &tool.input_schema;
+    if let Some(keyword) = UNEDITABLE.iter().find(|k| schema.contains_key(**k)) {
+        return Err(format!(
+            "its input schema uses \"{keyword}\", which the hub does not edit; leave the tool out of fixedArgs"
+        ));
+    }
+    let Some(Value::Object(properties)) = schema.get("properties") else {
+        return Err("its input schema has no properties".into());
+    };
+    let required = |argument: &str| {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|r| r.iter().any(|name| name.as_str() == Some(argument)))
+    };
+    let mut tool = tool.clone();
+    for (argument, value) in fixed {
+        if !properties.contains_key(argument) {
+            return Err(format!("the tool has no argument \"{argument}\""));
+        }
+        if value.is_null() && required(argument) {
+            return Err(format!(
+                "\"{argument}\" is required by the server, so it cannot be left out (null)"
+            ));
+        }
+        tool = without_argument(&tool, argument);
+    }
+    Ok(tool)
+}
+
+/// Set on `arguments` what `fixedArgs` says for `tool`, over whatever the agent sent.
+fn fix_arguments(
+    config: &crate::config::ServerConfig,
+    tool: &str,
+    arguments: &mut Option<Map<String, Value>>,
+) {
+    let Some(fixed) = config.fixed_args.get(tool) else {
+        return;
+    };
+    let arguments = arguments.get_or_insert_default();
+    for (argument, value) in fixed {
+        match value {
+            Value::Null => arguments.remove(argument),
+            value => arguments.insert(argument.clone(), value.clone()),
+        };
+    }
 }
 
 /// In a tool's `_meta`: Claude Code loads the tool up front instead of through tool search.
@@ -358,6 +469,10 @@ pub struct ServerReport {
     pub protocol: Option<String>,
     /// The names of the skills it serves, if the hub passes them on.
     pub skills: Option<Vec<String>>,
+    /// Tools it offers that its `tools` in the config leaves out.
+    pub unlisted: Vec<String>,
+    /// Tools the config names (in `tools` or `fixedArgs`) that it does not offer.
+    pub missing: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -634,11 +749,14 @@ impl Hub {
                 true => skills_of(u).await.ok(),
                 false => None,
             };
+            let (tools, unlisted, missing) = tool_report(&u.server, listed);
             ServerReport {
                 name: u.name().to_owned(),
-                tools: listed.map(|t| t.len()).map_err(|e| e.to_string()),
+                tools,
                 protocol: u.protocol(),
                 skills: skills.map(|s| s.iter().map(|s| s.name().to_owned()).collect()),
+                unlisted,
+                missing,
             }
         });
         futures::future::join_all(asking).await
@@ -1034,8 +1152,17 @@ impl ServerHandler for Hub {
                 upstream.name()
             );
             ("skipped", None, Ok(note(text)))
+        } else if !upstream.server.allows(&tool) {
+            // Even if the agent guessed the name of a tool it was never shown.
+            let text = format!(
+                "mcp-hub: {} has no tool \"{tool}\" here: only the tools the hub's config \
+                 lists for it can be called.",
+                upstream.name()
+            );
+            ("refused", None, Ok(note(text)))
         } else {
             request.name = tool.clone().into();
+            fix_arguments(&upstream.server, &tool, &mut request.arguments);
             // Where the agent works, unless it named a folder itself (it was not listed).
             if let Some((argument, folder)) = client.folder_for(upstream) {
                 let arguments = request.arguments.get_or_insert_default();
@@ -1184,7 +1311,15 @@ mod tests {
                 .unwrap();
         let all = [tool.clone(), plain.clone()];
 
-        let listed = hub_tools("s", &all, Some(200));
+        let server = |max: &str| {
+            let config =
+                format!(r#"{{"servers":{{"s":{{"url":"https://s/","maxDescription":{max}}}}}}}"#);
+            crate::config::parse_config(&config)
+                .unwrap()
+                .servers
+                .remove(0)
+        };
+        let listed = hub_tools(&server("200"), &all).unwrap();
         let parts: Vec<_> = listed.full["s__t"]
             .iter()
             .map(|(p, _)| p.as_str())
@@ -1209,7 +1344,7 @@ mod tests {
             &plain.input_schema
         ));
 
-        let listed = hub_tools("s", &all, None);
+        let listed = hub_tools(&server("0"), &all).unwrap();
         assert!(listed.full.is_empty());
         assert_eq!(listed.tools[0].description, tool.description);
     }

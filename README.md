@@ -240,6 +240,11 @@ stdio server, see [Local (stdio) servers](#local-stdio-servers)).
     tokens). Store it with `mcp-hub set-token <name>` (input hidden).
     For GitHub use a fine-grained personal access token limited to the repos and
     permissions you want agents to have.
+  - `"bearerFile": "/abs/path"` for a static token kept in a file of its own,
+    which the hub reads on every new connection and never copies (another
+    program may rotate it). The file must not be writable by anyone but its
+    owner (0600 or 0640; a world-readable one gets a warning); a trailing newline
+    is not part of the token.
   - neither, for servers that need no authentication.
 - `idleTimeout`: optional, in seconds; close the session with the server after
   that long without a tool call (the next call opens a new one). Off by default:
@@ -283,6 +288,27 @@ stdio server, see [Local (stdio) servers](#local-stdio-servers)).
 - `skills`: optional, `false` to keep the server's skills, if it serves some,
   from agents. Also accepted at the top level, where `false` turns off the
   hub's own skill too and is every server's default. See [Skills](#skills).
+- `tools`: optional, the only tools of this server agents get, by their own
+  exact names (`"tools": ["search_products"]`). The others are neither listed
+  nor callable: a call to one, even by an agent that guesses its name, is
+  refused with a note. A tool the server adds later stays out until you list
+  it, and `mcp-hub status` names the tools a server offers beyond its list, and
+  those its list names that it does not offer. Without `tools` every tool gets
+  through. It does not limit the server's skills: give it `"skills": false` for
+  that. `alwaysLoad` and `fixedArgs` may only name listed tools.
+- `fixedArgs`: optional, by tool (its own name), arguments the hub sets on every
+  call: `"fixedArgs": {"search_products": {"agentInfo": "ARC", "userIntent": null}}`.
+  Each is taken out of the tool's input schema (and its `required`), so agents
+  neither see nor fill it, and whatever an agent sends for it is replaced. A
+  value may be any JSON; `null` means the argument is removed from every call
+  instead, so a literal `null` cannot be sent. The hub only edits a schema's
+  top-level `properties`: a tool whose schema has `$ref`, `anyOf`, `oneOf`,
+  `allOf`, `not`, `if`/`then`/`else`, `dependencies`, `dependentRequired`,
+  `dependentSchemas` or `patternProperties` at the top, that has no such
+  argument, or that requires one set to `null`, makes the server fail to list
+  its tools (`mcp-hub status` says why) rather than ask agents for something
+  the hub then overrides. An argument may not be both fixed and the
+  `folderArgument`.
 
 Then restart the hub and check it:
 
@@ -446,6 +472,10 @@ an agent works, with a `description` added:
 - `secretEnv`: optional list of environment variables whose values are kept in
   the keyring instead of the config, e.g. `"secretEnv": ["GITHUB_TOKEN"]`.
   Store each with `mcp-hub set-token <name> <VAR>` (input hidden).
+- `envFiles`: optional, environment variables whose values are read from files
+  of their own each time the server starts, never copied, e.g.
+  `"envFiles": {"GITHUB_PERSONAL_ACCESS_TOKEN": "/etc/github/token"}`. The
+  same checks as `bearerFile` apply.
 - `idleTimeout`: optional, in seconds; how long the server may go without a tool
   call before the hub stops it. 600 (10 minutes) by default, `0` to never stop it.
 - `maxMemoryMb`: optional; stop the server when it uses more memory than this,
@@ -533,6 +563,7 @@ session gets its own:
 ## Day to day
 
     mcp-hub status             # can every upstream be reached? (asks the running hub)
+    mcp-hub status --json      # the same as JSON, for scripts (with each server's unlisted and missing tools)
     mcp-hub stats              # what the hub did lately (see "Measurements")
     mcp-hub login <server>     # OAuth login in the browser (also to re-login)
     mcp-hub logout <server>    # delete stored credentials for a server
@@ -689,6 +720,8 @@ state "off".
 - Activity record, when the config names a folder: `now.json`, `history.jsonl` there
 - Results too large to pass on whole: `~/.local/state/mcp-hub/results/` (kept an hour)
 - Each server's last tool list, for a restarted hub: `~/.local/state/mcp-hub/tools/`
+- Secrets, only with `MCP_HUB_SECRETS_DIR` set: one file per key in that folder
+  (see [Secrets in files](#secrets-in-files))
 - Service, Linux: `~/.config/systemd/user/mcp-hub.service`, generated from `systemd/`
 - Service, macOS: `~/Library/LaunchAgents/dev.mcp-hub.plist`, generated from `launchd/`
 - The hub's own skill: `skills/mcp-hub/SKILL.md`, built into the binary with this README
@@ -698,6 +731,36 @@ state "off".
   `src/secrets.rs` (keyring), `src/stats.rs` (the record and `mcp-hub stats`),
   `src/activity.rs` (the activity record),
   `src/results.rs` (`maxResult`, `compactResults`), `src/skill.rs` (the hub's own skill)
+
+### Secrets in files
+
+Where there is no keyring, as for a hub run as a system service under a user
+of its own, set `MCP_HUB_SECRETS_DIR` to an absolute path: the hub then keeps
+its secrets there instead, one file per key, named after the key, and never
+looks in the keyring. It is never chosen on its own, so a keyring that is
+merely locked never sends tokens to disk. The keys:
+
+- `hub:inbound-token`: the token agents use (`mcp-hub token`)
+- `<server>:oauth`: a server's OAuth credentials, as JSON (`mcp-hub login`)
+- `<server>:bearer`: a server's static token (`mcp-hub set-token <server>`)
+- `<server>:env:<var>`: a `secretEnv` value, the variable's name in lower case
+  (`mcp-hub set-token <server> <VAR>`)
+
+Each file holds the secret, optionally followed by a newline. A missing or
+empty file means no secret. The folder must exist and not be writable by
+anyone; no file may be writable by others than its owner (0600 or 0640 are
+right), and one anyone may read gets a warning in the log. `mcp-hub serve`
+checks them all at startup and refuses to start over a bad one; every read
+checks again. The hub writes a file (an OAuth refresh, `set-token`) by writing
+a new one next to it and renaming it over the old, so a reader never sees half
+a token; the file keeps its group and its mode, at most 0640, and a new one is
+0600. The hub's user therefore needs write access to the folder for logins and
+refreshes; files it only reads (a static token) may belong to another user, as
+long as the hub's user may read them.
+
+Permissions are the only protection: anyone who can read the files, root
+included, has the tokens. Use `bearerFile` or `envFiles` to read a token
+another program keeps in its own file, without a copy.
 
 ## Security model
 
@@ -713,8 +776,9 @@ state "off".
   keyring: on Linux the Secret Service (schema `dev.mcp-hub.Secret`, attribute
   `key`), on macOS the login Keychain (one generic password, service `mcp-hub`,
   account `mcp-hub/vault`, holding them all as JSON).
-  Nothing secret is written to disk by mcp-hub, and nothing is synced between
-  machines.
+  Unless `MCP_HUB_SECRETS_DIR` says otherwise (see
+  [Secrets in files](#secrets-in-files)), nothing secret is written to disk by
+  mcp-hub, and nothing is synced between machines.
 - The record for `mcp-hub stats` says which tools were called, when and by which
   agent, not with what or what came back; it stays on this machine, in a
   directory only you can read.

@@ -71,6 +71,9 @@ and "Local (stdio) servers":
   results out of the agent's context
 - `skipWhenEnv`
 - `folderArgument`, where the hub fills in the agent's folder
+- `tools`, the only tools of a server agents get, and `fixedArgs`, arguments
+  the hub sets on every call and hides from agents
+- `bearerFile` and `envFiles`, tokens read from files of their own
 - `skills`
 - `perAgent` and `maxCopies`, which give each agent its own copy of a stateful
   local server

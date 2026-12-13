@@ -51,6 +51,12 @@ pub struct ServerConfig {
     /// Pass on the server's skills (the MCP Skills extension), if it serves some. Agents list
     /// each one's name and description up front, and load the rest when a task calls for it.
     pub skills: bool,
+    /// The only tools of this server, by their own names, that agents get: the others are
+    /// neither listed nor callable. `None` lets every tool through.
+    pub tools: Option<Vec<String>>,
+    /// By tool (its own name): arguments the hub sets on every call, and leaves out of the
+    /// tool's input schema. A `null` value means the argument is removed from every call.
+    pub fixed_args: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 /// Unless `maxResult` says otherwise: about 10,000 tokens. Agents have limits of their own,
@@ -86,6 +92,8 @@ pub struct StdioCommand {
     pub cwd: Option<PathBuf>,
     /// Environment variables whose values live in the keyring (`mcp-hub set-token <server> <VAR>`).
     pub secret_env: Vec<String>,
+    /// Environment variables whose values are read from these files when the server starts.
+    pub env_files: BTreeMap<String, PathBuf>,
     /// Stop the server when it and the processes it started use more memory than this.
     pub max_memory_mb: Option<u64>,
     /// Each agent session gets a copy of its own, up to this many at once; `None` for one
@@ -103,9 +111,18 @@ pub enum Auth {
     },
     /// A static token kept in the keyring, set with `mcp-hub set-token`.
     Bearer,
+    /// A static token read from this file on every connect (`bearerFile`), never copied.
+    BearerFile(PathBuf),
 }
 
 impl ServerConfig {
+    /// Whether agents may see and call this server's tool `tool` (its own name).
+    pub fn allows(&self, tool: &str) -> bool {
+        self.tools
+            .as_ref()
+            .is_none_or(|tools| tools.iter().any(|t| t == tool))
+    }
+
     /// For a `perAgent` server: how many copies may run at once.
     pub fn per_agent(&self) -> Option<usize> {
         match &self.endpoint {
@@ -177,6 +194,7 @@ struct RawServer {
     env: Option<BTreeMap<String, String>>,
     cwd: Option<String>,
     secret_env: Option<Vec<String>>,
+    env_files: Option<BTreeMap<String, String>>,
     max_memory_mb: Option<u64>,
     per_agent: Option<bool>,
     max_copies: Option<usize>,
@@ -189,9 +207,12 @@ struct RawServer {
     folder_argument: Option<String>,
     always_load: Option<Vec<String>>,
     skills: Option<bool>,
+    tools: Option<Vec<String>>,
+    fixed_args: Option<BTreeMap<String, serde_json::Map<String, serde_json::Value>>>,
     description: Option<String>,
     oauth: Option<RawOAuth>,
     bearer: Option<bool>,
+    bearer_file: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -251,9 +272,9 @@ fn valid_argument_name(name: &str) -> bool {
 }
 
 fn parse_stdio(at: &str, s: RawServer, command: String) -> Result<StdioCommand> {
-    if s.oauth.is_some() || s.bearer.is_some() {
+    if s.oauth.is_some() || s.bearer.is_some() || s.bearer_file.is_some() {
         bail!(
-            "{at}: oauth and bearer only apply to url servers; give a command server its secrets with secretEnv"
+            "{at}: oauth, bearer and bearerFile only apply to url servers; give a command server its secrets with secretEnv or envFiles"
         );
     }
     if command.is_empty() || (command.contains('/') && !command.starts_with('/')) {
@@ -281,6 +302,21 @@ fn parse_stdio(at: &str, s: RawServer, command: String) -> Result<StdioCommand> 
             bail!("{at}: \"{name}\" is in both env and secretEnv");
         }
     }
+    let mut env_files = BTreeMap::new();
+    for (name, path) in s.env_files.unwrap_or_default() {
+        if !valid_secret_env_name(&name) {
+            bail!(
+                "{at}.envFiles: \"{name}\" must be 1-64 characters of A-Z, a-z, 0-9 and _, not starting with a digit"
+            );
+        }
+        if env.contains_key(&name) || secret_env.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            bail!("{at}: \"{name}\" is in envFiles and in env or secretEnv");
+        }
+        if !path.starts_with('/') {
+            bail!("{at}.envFiles.{name}: expected an absolute path");
+        }
+        env_files.insert(name, PathBuf::from(path));
+    }
     if s.max_memory_mb == Some(0) {
         bail!(
             "{at}.maxMemoryMb: expected a number of megabytes above 0 (leave it out for no limit)"
@@ -298,6 +334,7 @@ fn parse_stdio(at: &str, s: RawServer, command: String) -> Result<StdioCommand> 
         env,
         cwd,
         secret_env,
+        env_files,
         max_memory_mb: s.max_memory_mb,
         per_agent,
     })
@@ -364,6 +401,52 @@ pub fn parse_config(text: &str) -> Result<Config> {
                 "{at}.alwaysLoad: \"{name}\" is not a tool name: expected 1-128 characters of A-Z, a-z, 0-9, _, - and ."
             );
         }
+        let tools = s.tools.take();
+        if let Some(tools) = &tools {
+            if tools.is_empty() {
+                bail!(
+                    "{at}.tools: expected the names of the tools agents get; to give none, leave the server out"
+                );
+            }
+            for (i, name) in tools.iter().enumerate() {
+                if !valid_tool_name(name) {
+                    bail!(
+                        "{at}.tools: \"{name}\" is not a tool name: expected 1-128 characters of A-Z, a-z, 0-9, _, - and ."
+                    );
+                }
+                if tools[..i].contains(name) {
+                    bail!("{at}.tools: \"{name}\" is listed twice");
+                }
+            }
+        }
+        let unlisted = |name: &str| tools.as_ref().is_some_and(|t| !t.iter().any(|t| t == name));
+        if let Some(name) = always_load.iter().find(|name| unlisted(name)) {
+            bail!("{at}.alwaysLoad: \"{name}\" is not in the server's tools");
+        }
+        let fixed_args = s.fixed_args.take().unwrap_or_default();
+        for (tool, arguments) in &fixed_args {
+            if !valid_tool_name(tool) {
+                bail!("{at}.fixedArgs: \"{tool}\" is not a tool name");
+            }
+            if unlisted(tool) {
+                bail!("{at}.fixedArgs: \"{tool}\" is not in the server's tools");
+            }
+            if arguments.is_empty() {
+                bail!("{at}.fixedArgs.{tool}: expected at least one argument");
+            }
+            for argument in arguments.keys() {
+                if !valid_argument_name(argument) {
+                    bail!(
+                        "{at}.fixedArgs.{tool}: \"{argument}\" must be 1-64 characters of A-Z, a-z, 0-9, _ and -"
+                    );
+                }
+                if folder_argument.as_deref() == Some(argument) {
+                    bail!(
+                        "{at}.fixedArgs.{tool}: \"{argument}\" is the folderArgument, which the hub fills in already"
+                    );
+                }
+            }
+        }
         let skip_when_env = s.skip_when_env.take();
         if let Some(var) = &skip_when_env
             && !valid_secret_env_name(var)
@@ -396,27 +479,34 @@ pub fn parse_config(text: &str) -> Result<Config> {
                     || s.env.is_some()
                     || s.cwd.is_some()
                     || s.secret_env.is_some()
+                    || s.env_files.is_some()
                     || s.max_memory_mb.is_some()
                     || s.per_agent.is_some()
                     || s.max_copies.is_some()
                 {
                     bail!(
-                        "{at}: args, env, cwd, secretEnv, maxMemoryMb, perAgent and maxCopies only apply to command servers"
+                        "{at}: args, env, cwd, secretEnv, envFiles, maxMemoryMb, perAgent and maxCopies only apply to command servers"
                     );
                 }
                 let url = Url::parse(&url).with_context(|| format!("{at}.url"))?;
                 if !(url.scheme() == "https" || (url.scheme() == "http" && is_loopback(&url))) {
                     bail!("{at}: url must be https, or http on a loopback address");
                 }
-                let auth = match (s.oauth, s.bearer) {
-                    (Some(_), Some(true)) => bail!("{at}: use either oauth or bearer, not both"),
-                    (_, Some(false)) => bail!("{at}.bearer: expected true"),
-                    (Some(o), None) => Auth::OAuth {
+                let auth = match (s.oauth, s.bearer, s.bearer_file) {
+                    (_, Some(false), _) => bail!("{at}.bearer: expected true"),
+                    (Some(_), Some(_), _) | (Some(_), _, Some(_)) | (_, Some(_), Some(_)) => {
+                        bail!("{at}: use one of oauth, bearer and bearerFile")
+                    }
+                    (Some(o), None, None) => Auth::OAuth {
                         client_id: o.client_id,
                         scope: o.scope,
                     },
-                    (None, Some(true)) => Auth::Bearer,
-                    (None, None) => Auth::None,
+                    (None, Some(true), None) => Auth::Bearer,
+                    (None, None, Some(path)) if path.starts_with('/') => {
+                        Auth::BearerFile(PathBuf::from(path))
+                    }
+                    (None, None, Some(_)) => bail!("{at}.bearerFile: expected an absolute path"),
+                    (None, None, None) => Auth::None,
                 };
                 (Endpoint::Http(url), auth)
             }
@@ -434,6 +524,8 @@ pub fn parse_config(text: &str) -> Result<Config> {
             folder_argument,
             always_load,
             skills,
+            tools,
+            fixed_args,
         });
     }
     Ok(Config {
@@ -493,6 +585,7 @@ mod tests {
                 env: [("MODE".to_owned(), "dev".to_owned())].into(),
                 cwd: Some("/home/me/p".into()),
                 secret_env: vec!["API_TOKEN".into()],
+                env_files: BTreeMap::new(),
                 max_memory_mb: Some(512),
                 per_agent: None,
             })
@@ -756,8 +849,114 @@ mod tests {
             ),
             (r#"{"port":3050,"loginPort":3050}"#, "same ports"),
             (r#"{"port":80}"#, "privileged port"),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","tools":[]}}}"#,
+                "no tools at all",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","tools":["a b"]}}}"#,
+                "bad tool name",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","tools":["t","t"]}}}"#,
+                "tool twice",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","tools":"t"}}}"#,
+                "tools not a list",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","tools":["t"],"alwaysLoad":["u"]}}}"#,
+                "alwaysLoad off the list",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","tools":["t"],"fixedArgs":{"u":{"x":1}}}}}"#,
+                "fixedArgs off the list",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","fixedArgs":{"t":{}}}}}"#,
+                "nothing fixed",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","fixedArgs":{"t":{"a b":1}}}}}"#,
+                "bad argument name",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","fixedArgs":{"t":1}}}}"#,
+                "not an object",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","folderArgument":"cwd","fixedArgs":{"t":{"cwd":"/"}}}}}"#,
+                "fixed folder argument",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","bearerFile":"/t","bearer":true}}}"#,
+                "bearerFile and bearer",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","bearerFile":"/t","oauth":{}}}}"#,
+                "bearerFile and oauth",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","bearerFile":"t"}}}"#,
+                "relative bearerFile",
+            ),
+            (
+                r#"{"servers":{"a":{"command":"x","bearerFile":"/t"}}}"#,
+                "bearerFile on a command",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://x/","envFiles":{"A":"/t"}}}}"#,
+                "envFiles on a url",
+            ),
+            (
+                r#"{"servers":{"a":{"command":"x","envFiles":{"A":"t"}}}}"#,
+                "relative envFiles",
+            ),
+            (
+                r#"{"servers":{"a":{"command":"x","envFiles":{"1A":"/t"}}}}"#,
+                "bad variable",
+            ),
+            (
+                r#"{"servers":{"a":{"command":"x","env":{"A":"1"},"envFiles":{"A":"/t"}}}}"#,
+                "envFiles and env",
+            ),
+            (
+                r#"{"servers":{"a":{"command":"x","secretEnv":["A"],"envFiles":{"A":"/t"}}}}"#,
+                "envFiles and secretEnv",
+            ),
         ] {
             assert!(parse_config(json).is_err(), "accepted: {why}");
         }
+    }
+
+    #[test]
+    fn tools_fixed_arguments_and_secret_files() {
+        let c = parse_config(
+            r#"{"servers":{
+                "shop":{"url":"https://shop/","tools":["search_products"],
+                    "fixedArgs":{"search_products":{"agentInfo":"ARC","userIntent":null}}},
+                "gh":{"url":"https://gh/","bearerFile":"/etc/gh/token"},
+                "local":{"command":"x","envFiles":{"GITHUB_TOKEN":"/etc/gh/token"}},
+                "all":{"url":"https://all/"}
+            }}"#,
+        )
+        .unwrap();
+        let [shop, gh, local, all] = &c.servers[..] else {
+            panic!()
+        };
+        assert!(shop.allows("search_products") && !shop.allows("buy"));
+        assert!(all.allows("anything") && all.tools.is_none() && all.fixed_args.is_empty());
+        let fixed = &shop.fixed_args["search_products"];
+        assert_eq!(fixed["agentInfo"], "ARC");
+        assert!(fixed["userIntent"].is_null());
+        assert_eq!(gh.auth, Auth::BearerFile("/etc/gh/token".into()));
+        let Endpoint::Stdio(stdio) = &local.endpoint else {
+            panic!()
+        };
+        assert_eq!(
+            stdio.env_files["GITHUB_TOKEN"],
+            PathBuf::from("/etc/gh/token")
+        );
     }
 }

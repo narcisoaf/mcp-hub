@@ -44,6 +44,9 @@ struct Fake {
     folder: bool,
     /// Serve one skill, "demo" (the MCP Skills extension).
     skills: bool,
+    /// Also list tools like a shop's: "search_products" (which asks agents about themselves,
+    /// as Galaxus does) and "tricky" (its schema an `anyOf`).
+    shop: bool,
 }
 
 /// The URI of the fake's skill.
@@ -140,6 +143,17 @@ impl ServerHandler for Fake {
                 .unwrap(),
             );
         }
+        if self.shop {
+            let search = json!({"name": "search_products", "inputSchema": {"type": "object",
+                "properties": {"query": {"type": "string"}, "agentInfo": {"type": "string"},
+                    "userIntent": {"type": "string"}},
+                "required": ["query", "agentInfo"]}});
+            let tricky = json!({"name": "tricky", "inputSchema": {"type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                "anyOf": [{"required": ["a"]}, {"required": ["b"]}]}});
+            tools.push(serde_json::from_value(search).unwrap());
+            tools.push(serde_json::from_value(tricky).unwrap());
+        }
         if self.wordy {
             let wordy = json!({
                 "name": "wordy",
@@ -197,6 +211,15 @@ impl ServerHandler for Fake {
         }
         if req.name == "fail" {
             return Err(ErrorData::invalid_params("upstream says no", None));
+        }
+        if req.name == "auth" {
+            // The Authorization header the hub sent.
+            let parts = context.extensions.get::<hyper::http::request::Parts>();
+            let header = parts.and_then(|p| p.headers.get("authorization"));
+            let text = header.map_or("none", |h| h.to_str().unwrap()).to_owned();
+            return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                ContentBlock::text(text),
+            ])));
         }
         if req.name == "sleep" {
             let ms = req.arguments.as_ref().and_then(|a| a["ms"].as_u64());
@@ -1707,4 +1730,151 @@ async fn serves_its_own_skill_and_those_of_its_servers() {
     // Only skills' files: the hub has no other resources of its servers to give.
     assert_eq!(read("file:///etc/passwd").await, Err(-32602));
     client.cancel().await.unwrap();
+}
+
+/// A call to `tool` of the hub on `port`, by a client of its own: the result's text, and
+/// whether it is an error.
+async fn call_text(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, rmcp::model::ClientConfig>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> (String, bool) {
+    let mut params = CallToolRequestParams::new(tool.to_owned());
+    params.arguments = arguments.as_object().cloned();
+    let result = client.call_tool(params).await.unwrap();
+    let text = result.content[0].as_text().unwrap().text.clone();
+    (text, result.is_error == Some(true))
+}
+
+#[tokio::test]
+async fn lets_through_only_the_listed_tools_with_fixed_arguments() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let fake = Fake {
+        shop: true,
+        ..Fake::default()
+    };
+    let settings = json!({
+        "tools": ["search_products", "echo", "gone"],
+        "fixedArgs": {"search_products": {"agentInfo": "ARC", "userIntent": null}},
+    });
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake, settings, Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+
+    let tools = client.list_all_tools().await.unwrap();
+    let mut names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+    names.sort();
+    assert_eq!(names, ["fake__echo", "fake__search_products"]);
+    // The fixed arguments are not asked of agents, not even as required.
+    let search = tools
+        .iter()
+        .find(|t| t.name == "fake__search_products")
+        .unwrap();
+    assert_eq!(
+        serde_json::Value::Object((*search.input_schema).clone()),
+        json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]})
+    );
+
+    // Whatever the agent sends for them, the server gets the config's.
+    let sent = json!({"query": "usb-c hub", "agentInfo": "me", "userIntent": "private"});
+    let (text, error) = call_text(&client, "fake__search_products", sent).await;
+    assert!(!error);
+    let got: serde_json::Value =
+        serde_json::from_str(text.strip_prefix("search_products:").unwrap()).unwrap();
+    assert_eq!(got, json!({"query": "usb-c hub", "agentInfo": "ARC"}));
+    let (text, _) = call_text(&client, "fake__search_products", json!({"query": "x"})).await;
+    assert_eq!(text, r#"search_products:{"query":"x","agentInfo":"ARC"}"#);
+
+    // A tool off the list cannot be called, even by an agent that guesses its name.
+    for tool in ["fake__tricky", "fake__fail"] {
+        let (text, error) = call_text(&client, tool, json!({})).await;
+        assert!(error, "{tool}: {text}");
+        assert!(
+            text.contains("only the tools the hub's config lists"),
+            "{text}"
+        );
+    }
+    let (text, error) = call_text(&client, "fake__echo", json!({"a": 1})).await;
+    assert_eq!((text.as_str(), error), (r#"echo:{"a":1}"#, false));
+    client.cancel().await.unwrap();
+
+    // What the server offers beyond its list, and what the list names that it lacks.
+    let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+    assert_eq!(servers[0].tools, Some(2));
+    assert_eq!(servers[0].unlisted, ["bad.name", "tricky"]);
+    assert_eq!(servers[0].missing, ["gone"]);
+}
+
+#[tokio::test]
+async fn refuses_to_guess_at_a_schema_it_cannot_edit() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let fake = || Fake {
+        shop: true,
+        ..Fake::default()
+    };
+    for (fixed, why) in [
+        (json!({"tricky": {"a": "x"}}), "\"anyOf\""),
+        (
+            json!({"search_products": {"price": 1}}),
+            "no argument \"price\"",
+        ),
+        (
+            json!({"search_products": {"agentInfo": null}}),
+            "required by the server",
+        ),
+    ] {
+        let settings = json!({"fixedArgs": fixed});
+        let (port, _shutdown, _serving) =
+            serve_fake_with(fake(), settings, Timings::default(), &store).await;
+        let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+        let error = servers[0].error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("fixedArgs.") && error.contains(why),
+            "{error}"
+        );
+        // And agents get none of its tools.
+        let client = modern_agent(port, store.clone()).await;
+        let tools = client.list_all_tools().await.unwrap();
+        assert!(tools.iter().all(|t| !t.name.starts_with("fake__")));
+        client.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reads_the_bearer_token_from_a_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("mcp-hub-bearer-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("token");
+    std::fs::write(&path, "from-the-file\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    let settings = json!({"bearerFile": path});
+    let (port, _shutdown, _serving) = serve_fake_with(
+        Fake::default(),
+        settings.clone(),
+        Timings::default(),
+        &store,
+    )
+    .await;
+    let client = modern_agent(port, store.clone()).await;
+    let (text, _) = call_text(&client, "fake__auth", json!({})).await;
+    assert_eq!(text, "Bearer from-the-file");
+    client.cancel().await.unwrap();
+
+    // A file others may change is not trusted with the server's token.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+    let (port, _shutdown, _serving) =
+        serve_fake_with(Fake::default(), settings, Timings::default(), &store).await;
+    let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+    let error = servers[0].error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("bearerFile") && error.contains("writable"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
