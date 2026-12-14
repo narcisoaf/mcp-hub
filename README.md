@@ -677,7 +677,8 @@ fixes it, which the agent can pass on to you, as
 
 (`set-token` for a `bearer` server, the file for `bearerFile`). `mcp-hub status
 --json` gives each server that takes credentials an `"auth"` of `"signedIn"` or
-`"signedOut"`; `mcp-hub stats` counts such calls as `signed_out`.
+`"signedOut"`; `mcp-hub stats` counts the calls that waited on a sign-in
+(`signed_out`) and those the hub refused.
 
 OAuth logins are kept alive by the hub:
 
@@ -709,7 +710,7 @@ It is up to each agent: set `MCP_HUB_TOOL_SEARCH=1` in the environment of its
 `mcp-hub connect` (Codex: `env = { MCP_HUB_TOOL_SEARCH = "1" }` under
 `[mcp_servers.hub]`; JSON configs: `"env": {"MCP_HUB_TOOL_SEARCH": "1"}`), or send
 the header `x-mcp-hub-tool-search: 1`. Calls through `hub__tool_call` are
-recorded under the tool they call.
+recorded under the tool they call; `mcp-hub stats` says how many came that way.
 
 ### When a call goes wrong
 

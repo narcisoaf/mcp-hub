@@ -167,6 +167,12 @@ struct Calls {
     cut: u64,
     /// Characters saved by dropping empty fields.
     compacted: u64,
+    /// Calls the hub could not make until it signs in again.
+    signed_out: u64,
+    /// Calls the hub refused: a read-only server, or a tool its config leaves out.
+    refused: u64,
+    /// Calls made through hub__tool_call, by agents that search for tools.
+    via_tool_call: u64,
 }
 
 impl Calls {
@@ -178,6 +184,9 @@ impl Calls {
         self.failed += u64::from(!done);
         self.cut += u64::from(event["cut"].as_u64().is_some());
         self.compacted += event["compacted"].as_u64().unwrap_or(0);
+        self.signed_out += u64::from(event["outcome"] == "signed_out");
+        self.refused += u64::from(event["outcome"] == "refused");
+        self.via_tool_call += u64::from(event["via"] == crate::search::CALL);
     }
 
     fn summary(&mut self) -> Value {
@@ -194,6 +203,9 @@ impl Calls {
             "totalChars": self.chars.iter().sum::<u64>(),
             "cut": self.cut,
             "compacted": self.compacted,
+            "signedOut": self.signed_out,
+            "refused": self.refused,
+            "viaToolCall": self.via_tool_call,
         })
     }
 }
@@ -232,8 +244,9 @@ pub fn summary(dir: &Path, days: u64, listed: Option<(&[Value], &str)>) -> Value
     let mut by_agent: BTreeMap<String, (Calls, u64)> = BTreeMap::new();
     let mut servers: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     let mut errors: BTreeMap<(String, String), u64> = BTreeMap::new();
-    // Per server, as of its last tool list: tools with a description cut, and bytes saved.
-    let mut cuts: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    // Per server, as of its last tool list: tools with a description cut, tools with a
+    // compacted schema, and bytes saved.
+    let mut cuts: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     // Skills: lists asked for, the last list's size, and per (skill, server) gets, file reads
     // and failures.
     let (mut skill_lists, mut last_list) = (0u64, json!({"skills": 0, "chars": 0}));
@@ -272,7 +285,11 @@ pub fn summary(dir: &Path, days: u64, listed: Option<(&[Value], &str)>) -> Value
             "tools" => {
                 let saved = e["bytesBeforeCuts"].as_u64().unwrap_or(0);
                 let saved = saved.saturating_sub(e["bytes"].as_u64().unwrap_or(0));
-                let cut = (e["toolsCut"].as_u64().unwrap_or(0), saved);
+                let cut = (
+                    e["toolsCut"].as_u64().unwrap_or(0),
+                    e["schemasCompacted"].as_u64().unwrap_or(0),
+                    saved,
+                );
                 cuts.insert(e["server"].as_str().unwrap_or("?").to_owned(), cut);
             }
             "skill" => match e["method"].as_str().unwrap_or("") {
@@ -302,6 +319,9 @@ pub fn summary(dir: &Path, days: u64, listed: Option<(&[Value], &str)>) -> Value
         total.failed += calls.failed;
         total.cut += calls.cut;
         total.compacted += calls.compacted;
+        total.signed_out += calls.signed_out;
+        total.refused += calls.refused;
+        total.via_tool_call += calls.via_tool_call;
     }
     let mut called: Vec<_> = by_tool.iter_mut().map(|(k, v)| (k, v.summary())).collect();
     called.sort_by_key(|(_, s)| std::cmp::Reverse(s["totalChars"].as_u64()));
@@ -344,8 +364,9 @@ pub fn summary(dir: &Path, days: u64, listed: Option<(&[Value], &str)>) -> Value
         }).collect::<Vec<_>>(),
         "servers": servers,
         "descriptionsCut": {
-            "tools": cuts.values().map(|(tools, _)| tools).sum::<u64>(),
-            "bytesSaved": cuts.values().map(|(_, saved)| saved).sum::<u64>(),
+            "tools": cuts.values().map(|(tools, _, _)| tools).sum::<u64>(),
+            "schemasCompacted": cuts.values().map(|(_, schemas, _)| schemas).sum::<u64>(),
+            "bytesSaved": cuts.values().map(|(_, _, saved)| saved).sum::<u64>(),
         },
         "errors": errors.iter().take(15).map(|((tool, error), n)| {
             json!({"tool": tool, "error": error, "times": n})
@@ -439,6 +460,23 @@ pub fn render(s: &Value, all: bool) -> String {
             "{} results kept in a file for being too large; {} characters saved by dropping empty fields",
             n(&total["cut"]),
             short(&total["compacted"]),
+        );
+    }
+
+    if n(&total["signedOut"]) > 0 || n(&total["refused"]) > 0 {
+        let _ = writeln!(
+            out,
+            "{} calls waited on a sign-in (signed_out); {} refused (read-only server, or a tool \
+             the config leaves out)",
+            n(&total["signedOut"]),
+            n(&total["refused"]),
+        );
+    }
+    if n(&total["viaToolCall"]) > 0 {
+        let _ = writeln!(
+            out,
+            "{} calls made through hub__tool_call by agents that search for tools",
+            n(&total["viaToolCall"]),
         );
     }
 
@@ -607,11 +645,21 @@ pub fn render(s: &Value, all: bool) -> String {
             );
         }
         let cut = &s["descriptionsCut"];
-        if n(&cut["tools"]) > 0 {
+        let (descriptions, schemas) = (n(&cut["tools"]), n(&cut["schemasCompacted"]));
+        if descriptions > 0 || schemas > 0 {
+            let mut what = Vec::new();
+            if descriptions > 0 {
+                what.push(format!(
+                    "descriptions cut short in {descriptions} tools (hub__describe has them in full)"
+                ));
+            }
+            if schemas > 0 {
+                what.push(format!("schemas compacted in {schemas} tools"));
+            }
             let _ = writeln!(
                 out,
-                "Descriptions cut short in {} tools, which saves {} bytes (hub__describe has them in full)",
-                n(&cut["tools"]),
+                "Shortened: {}, which saves {} bytes",
+                what.join("; "),
                 short(&cut["bytesSaved"]),
             );
         }
@@ -736,7 +784,7 @@ mod tests {
         assert_eq!(s["servers"]["s"]["idle"], 1);
         assert_eq!(
             s["descriptionsCut"],
-            json!({"tools": 2, "bytesSaved": 4100})
+            json!({"tools": 2, "schemasCompacted": 0, "bytesSaved": 4100})
         );
         assert_eq!(s["definitions"]["neverCalled"], json!(["s__z"]));
         // What a model reads: no output schema, no annotations.
@@ -776,6 +824,42 @@ mod tests {
             MAX_BYTES
         );
         assert_eq!(summary(&dir, 7, None)["total"]["calls"], 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn counts_sign_ins_refusals_searches_and_compacted_schemas() {
+        let dir = std::env::temp_dir().join(format!("mcp-hub-stats-o-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let stats = Stats::open(&dir);
+        let call = |outcome: &str, via: Option<&str>| {
+            json!({"server": "s", "tool": "t", "client": "codex/1", "ms": 1,
+                   "outcome": outcome, "text": 1, "via": via})
+        };
+        stats.record("call", call("signed_out", None));
+        stats.record("call", call("refused", Some(crate::search::CALL)));
+        stats.record("call", call("ok", Some(crate::search::CALL)));
+        let listed = json!({"server": "s", "bytes": 900, "bytesBeforeCuts": 1000,
+                            "schemasCompacted": 4});
+        stats.record("tools", listed);
+        let s = summary(&dir, 7, Some((&[json!({"name": "s__t"})], "")));
+        assert_eq!(s["total"]["signedOut"], 1);
+        assert_eq!(s["total"]["refused"], 1);
+        assert_eq!(s["total"]["viaToolCall"], 2);
+        assert_eq!(
+            s["descriptionsCut"],
+            json!({"tools": 0, "schemasCompacted": 4, "bytesSaved": 100})
+        );
+        let text = render(&s, false);
+        assert!(text.contains("1 calls waited on a sign-in"), "{text}");
+        assert!(
+            text.contains("2 calls made through hub__tool_call"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Shortened: schemas compacted in 4 tools, which saves 100 bytes"),
+            "{text}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
