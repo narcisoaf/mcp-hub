@@ -505,7 +505,7 @@ impl Upstream {
     fn fingerprint(&self) -> String {
         let s = &self.server;
         let about = format!(
-            "{} {:?} {:?} {:?} {:?} {:?} {} {}",
+            "{} {:?} {:?} {:?} {:?} {:?} {} {} {:?}",
             env!("CARGO_PKG_VERSION"),
             s.endpoint,
             s.auth,
@@ -513,7 +513,9 @@ impl Upstream {
             s.tools,
             s.fixed_args,
             s.read_only,
-            s.compact_schemas
+            s.compact_schemas,
+            // Some servers serve other tools by header (GitHub's X-MCP-Toolsets).
+            s.headers
         );
         let digest = <sha2::Sha256 as sha2::Digest>::digest(about.as_bytes());
         digest.iter().map(|b| format!("{b:02x}")).collect()

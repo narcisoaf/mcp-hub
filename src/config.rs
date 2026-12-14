@@ -150,6 +150,13 @@ impl ServerConfig {
         let within = |dirs: &[PathBuf], folder: &std::path::Path| {
             dirs.iter().any(|dir| folder.starts_with(dir))
         };
+        // A folder with ".." in it could be under one of the folders by its components and
+        // outside it in fact: taken as no folder.
+        let folder = folder.filter(|folder| {
+            !folder
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        });
         match folder {
             None => self.only_in_folders.is_empty(),
             Some(folder) => {
@@ -298,7 +305,7 @@ fn is_loopback(url: &Url) -> bool {
 }
 
 /// Conventional names only, so each `secretEnv` maps to its own lowercase keyring key.
-fn valid_secret_env_name(name: &str) -> bool {
+pub(crate) fn valid_secret_env_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -321,7 +328,7 @@ fn valid_argument_name(name: &str) -> bool {
 }
 
 /// Headers the hub, or the MCP client in it, sets: a config cannot.
-const RESERVED_HEADERS: &[&str] = &[
+pub(crate) const RESERVED_HEADERS: &[&str] = &[
     "accept",
     "content-type",
     "content-length",
@@ -1202,6 +1209,7 @@ mod tests {
         assert!(other.serves_folder(None));
         assert!(other.serves_folder(Some(path("/srv/work"))));
         assert!(!other.serves_folder(Some(path("/srv/private/x"))));
+        assert!(!local.serves_folder(Some(path("/srv/work/../private"))));
         assert!(gh.serves_folder(None));
     }
 }

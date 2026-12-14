@@ -386,6 +386,22 @@ pub fn propose(found: &[Found], config: &Config, only: &[String]) -> Proposal {
             if *entry != found.entry {
                 let why = "another agent sets up a server of that name differently".to_owned();
                 proposal.skipped.push((format!("{name} in {from}"), why));
+            } else if let Some((_, Value::Object(server), _)) =
+                proposal.servers.iter_mut().find(|(n, _, _)| *n == name)
+            {
+                // The same server once more: for one more project, or for every folder.
+                match &found.folder {
+                    None => {
+                        server.remove("onlyInFolders");
+                    }
+                    Some(folder) => {
+                        if let Some(Value::Array(folders)) = server.get_mut("onlyInFolders")
+                            && !folders.iter().any(|f| f == folder)
+                        {
+                            folders.push(folder.clone().into());
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -410,6 +426,16 @@ pub fn propose(found: &[Found], config: &Config, only: &[String]) -> Proposal {
                 if !args.is_empty() {
                     server.insert("args".into(), json!(args));
                 }
+                let named = std::iter::once(command)
+                    .chain(args)
+                    .chain(cwd)
+                    .any(|v| v.contains("${"));
+                if named {
+                    note(
+                        &mut proposal,
+                        "its command, args or cwd take ${...} variables, which the hub fills in only in env and headers: write their values in yourself".into(),
+                    );
+                }
                 let (mut plain, mut secret_env) = (Map::new(), Vec::new());
                 for (var, value) in env {
                     if agent_variable(value) {
@@ -425,6 +451,15 @@ pub fn propose(found: &[Found], config: &Config, only: &[String]) -> Proposal {
                             &mut proposal,
                             format!(
                                 "env.{var} takes {value} from the hub's environment: set it where the hub runs"
+                            ),
+                        );
+                    } else if (secret_name(var) || secret_value(value))
+                        && !crate::config::valid_secret_env_name(var)
+                    {
+                        note(
+                            &mut proposal,
+                            format!(
+                                "env.{var} holds a secret, and the hub keeps secrets only for variables named with A-Z, a-z, 0-9 and _: set it up yourself"
                             ),
                         );
                     } else if secret_name(var) || secret_value(value) {
@@ -450,10 +485,31 @@ pub fn propose(found: &[Found], config: &Config, only: &[String]) -> Proposal {
             }
             Entry::Http { url, headers, sse } => {
                 server.insert("url".into(), url.clone().into());
+                if url.contains("${") {
+                    note(
+                        &mut proposal,
+                        "its url takes ${...} variables, which the hub fills in only in env and headers: write their values in yourself".into(),
+                    );
+                }
                 let mut kept = Map::new();
                 for (header, value) in headers {
                     let bearer = value.strip_prefix("Bearer ").map(str::trim);
-                    if agent_variable(value) {
+                    let lower = header.to_ascii_lowercase();
+                    if crate::config::RESERVED_HEADERS.contains(&lower.as_str()) {
+                        note(
+                            &mut proposal,
+                            format!("headers.{header} is left out: the hub sets it itself"),
+                        );
+                    } else if header.parse::<hyper::http::HeaderName>().is_err()
+                        || value.contains(['\r', '\n'])
+                    {
+                        note(
+                            &mut proposal,
+                            format!(
+                                "headers.{header} is left out: it is not a header the hub can send"
+                            ),
+                        );
+                    } else if agent_variable(value) {
                         note(
                             &mut proposal,
                             format!(
@@ -756,6 +812,46 @@ mod tests {
 
         let only = propose(&found, &config, &["db".to_owned()]);
         assert_eq!(only.servers.len(), 1);
+
+        // Headers and variables the hub's config does not take are left out, with a note.
+        let odd = r#"{"mcpServers": {
+            "web": {"url": "https://w.example/mcp", "headers": {"Accept": "application/json",
+                "X-Org": "acme"}},
+            "tool": {"command": "x", "args": ["--dir", "${HOME}/x"],
+                "env": {"my-token": "abcdefghijklmnopqrstuvwx12"}}}}"#;
+        let found = parse_json("Cursor", &file(), odd).unwrap();
+        let proposal = propose(&found, &config, &[]);
+        let mut text = json!({"servers": {}});
+        for (name, server, _) in &proposal.servers {
+            text["servers"][name] = server.clone();
+        }
+        parse_config(&text.to_string()).unwrap();
+        assert_eq!(text["servers"]["web"]["headers"], json!({"X-Org": "acme"}));
+        assert!(proposal.secrets.is_empty());
+        assert!(
+            proposal
+                .notes
+                .iter()
+                .any(|(n, t)| n == "tool" && t.contains("fills in only"))
+        );
+    }
+
+    #[test]
+    fn merges_the_folders_of_one_server() {
+        let config = parse_config("{}").unwrap();
+        let entry = r#"{"command": "npx", "args": ["devtools"]}"#;
+        let claude = format!(
+            r#"{{"projects": {{"/a": {{"mcpServers": {{"dev": {entry}}}}},
+                "/b": {{"mcpServers": {{"dev": {entry}}}}}}}}}"#
+        );
+        let mut found = parse_json("Claude Code", &file(), &claude).unwrap();
+        let proposal = propose(&found, &config, &[]);
+        assert_eq!(proposal.servers[0].1["onlyInFolders"], json!(["/a", "/b"]));
+        // Another agent has it for every folder.
+        let cursor = format!(r#"{{"mcpServers": {{"dev": {entry}}}}}"#);
+        found.extend(parse_json("Cursor", &file(), &cursor).unwrap());
+        let proposal = propose(&found, &config, &[]);
+        assert!(proposal.servers[0].1.get("onlyInFolders").is_none());
     }
 
     #[test]

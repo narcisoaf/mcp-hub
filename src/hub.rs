@@ -484,7 +484,8 @@ fn compact_schema(schema: &mut Value, top: bool) -> bool {
             }
         }
     }
-    for key in ["items", "additionalProperties", "not"] {
+    // Not into `not`: dropping a `null` there would let through what it turns away.
+    for key in ["items", "additionalProperties"] {
         if let Some(sub) = members.get_mut(key) {
             changed |= compact_schema(sub, false);
         }
@@ -952,13 +953,16 @@ impl Hub {
         json!({"skill": name, "file": &uri[root.len().min(uri.len())..]})
     }
 
-    /// For an agent that leaves out the servers in `skip`: something that changes whenever
-    /// the tools it gets change, and how many servers have yet to say what tools they have.
-    pub fn tools_version(&self, skip: &[String]) -> (String, usize) {
+    /// For an agent that leaves out the servers in `skip` and works in `folder`: something
+    /// that changes whenever the tools it gets change, and how many servers have yet to say
+    /// what tools they have. Leaves out the same servers as [`Hub::tools_for`], so that the
+    /// version matches the one its tool list carries.
+    pub fn tools_version(&self, skip: &[String], folder: Option<&str>) -> (String, usize) {
+        let folder = folder.map(std::path::Path::new);
         let listed = self
             .upstreams
             .iter()
-            .filter(|u| !skip.iter().any(|s| s == u.name()));
+            .filter(|u| !skip.iter().any(|s| s == u.name()) && u.server.serves_folder(folder));
         let (mut changes, mut pending) = (0u64, 0);
         for upstream in listed {
             changes = changes.wrapping_add(upstream.tools_generation());
@@ -1232,7 +1236,7 @@ impl ServerHandler for Hub {
             }),
         );
         let mut result = ListToolsResult::with_all_items(tools);
-        let (_, pending) = self.tools_version(&client.skip);
+        let (_, pending) = self.tools_version(&client.skip, client.folder.as_deref());
         result.ttl_ms = Some(if pending > 0 { 0 } else { LIST_TTL_MS });
         // Private: what an agent gets depends on its headers.
         result.cache_scope = Some(CacheScope::Private);

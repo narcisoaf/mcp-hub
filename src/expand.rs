@@ -1,6 +1,6 @@
 //! `${VAR}` and `${VAR:-fallback}` in config values (`headers`, `env`): filled in from the
 //! hub's own environment each time a server is connected to, so the value itself can stay
-//! out of the config file.
+//! out of the config file. `$${` is a literal `${`.
 
 /// The parts of a value: literal text and references to variables.
 #[derive(Debug, PartialEq)]
@@ -22,6 +22,13 @@ fn parts(value: &str) -> Result<Vec<Part<'_>>, String> {
     let mut parts = Vec::new();
     let mut rest = value;
     while let Some(start) = rest.find("${") {
+        // `$${` is a literal `${`.
+        if rest[..start].ends_with('$') {
+            parts.push(Part::Text(&rest[..start - 1]));
+            parts.push(Part::Text("${"));
+            rest = &rest[start + 2..];
+            continue;
+        }
         if start > 0 {
             parts.push(Part::Text(&rest[..start]));
         }
@@ -110,6 +117,8 @@ mod tests {
         assert_eq!(ok("${EMPTY:-x}"), "x");
         assert_eq!(ok("${MISSING:-}"), "");
         assert_eq!(ok("plain $HOME $ {"), "plain $HOME $ {");
+        assert_eq!(ok("$${TOKEN} ${TOKEN}"), "${TOKEN} abc");
+        assert!(check("a $${ b").is_ok());
         assert_eq!(
             expand_with("${MISSING}", env).unwrap_err(),
             "MISSING is not set in the hub's environment"

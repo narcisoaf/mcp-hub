@@ -142,7 +142,9 @@ impl Endpoint {
             return res;
         }
         // Taken before the request is handled: a list made after it has at least these tools.
-        let (version, pending) = self.hub.tools_version(&crate::hub::skipped(req.headers()));
+        let skip = crate::hub::skipped(req.headers());
+        let folder = crate::hub::folder(req.headers());
+        let (version, pending) = self.hub.tools_version(&skip, folder.as_deref());
         let mut res = self.mcp.handle(req).await;
         let headers = res.headers_mut();
         if let Ok(version) = version.parse() {

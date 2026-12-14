@@ -71,8 +71,10 @@ impl CredentialStore for KeyringCredentialStore {
         let Some(unsaved) = unsaved else {
             return Ok(stored);
         };
-        // A login since (`mcp-hub login`, in another process) wins over what is kept here.
-        let newer = stored.as_ref().is_some_and(|stored| {
+        // A login since (`mcp-hub login`, in another process) wins over what is kept here, and
+        // so does a logout: nothing stored any more. Kept credentials only ever replace ones
+        // that were stored when they came.
+        let newer = stored.as_ref().is_none_or(|stored| {
             stored.token_received_at.unwrap_or(0) > unsaved.token_received_at.unwrap_or(0)
         });
         if newer {
@@ -254,6 +256,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(s.load().await.unwrap().unwrap().token_received_at, Some(40));
+
+        // A logout made since (nothing stored) wins over what was kept too.
+        store.fail_writes(true);
+        s.save(credentials(Some(3600), true, 45)).await.unwrap();
+        store.fail_writes(false);
+        store.delete("s:oauth").await.unwrap();
+        assert!(s.load().await.unwrap().is_none());
+        assert!(state.unsaved.lock().unwrap().is_none());
 
         // Turned down: the login is over until new credentials come.
         let old = credentials(Some(3600), true, 40);

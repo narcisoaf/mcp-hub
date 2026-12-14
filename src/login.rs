@@ -149,7 +149,11 @@ pub fn pasted_callback(pasted: &str, redirect: &str, state: &str) -> Result<Stri
     }
     let url = if pasted.starts_with("http://") || pasted.starts_with("https://") {
         Url::parse(pasted).context("what was pasted is not an address")?
-    } else if pasted.contains('=') {
+    } else if pasted.starts_with('?')
+        || ["code=", "state=", "error="]
+            .iter()
+            .any(|key| pasted.split('&').any(|pair| pair.starts_with(key)))
+    {
         Url::parse(&format!("{redirect}?{}", pasted.trim_start_matches('?')))
             .context("what was pasted is not an address's query")?
     } else if pasted.chars().any(char::is_whitespace) {
@@ -313,6 +317,12 @@ mod tests {
             full
         );
         assert_eq!(pasted_callback("abc", REDIRECT, "s1").unwrap(), full);
+        // A bare code may end in base64's "=".
+        let padded = pasted_callback("abc==", REDIRECT, "s1").unwrap();
+        assert_eq!(
+            padded,
+            "http://127.0.0.1:3051/callback?code=abc%3D%3D&state=s1"
+        );
         let iss = "http://127.0.0.1:3051/callback?code=abc&state=s1&iss=https%3A%2F%2Fa.example";
         assert_eq!(pasted_callback(iss, REDIRECT, "s1").unwrap(), iss);
 

@@ -337,7 +337,7 @@ out of the agents' configs.
   request, as `"headers": {"X-Org": "acme", "X-Api-Key": "${ACME_KEY}"}`. A value
   may take environment variables of the hub's, `${VAR}` or `${VAR:-fallback}`,
   filled in each time the hub connects, so the secret stays out of the config
-  (a `$` without `{` is just a `$`). Headers the protocol itself sets
+  (a `$` without `{` is just a `$`, and `$${` is a literal `${`). Headers the protocol itself sets
   (`Accept`, `Content-Type`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and the
   like) cannot be given, nor `Authorization` together with `oauth`, `bearer`
   or `bearerFile`.
@@ -520,7 +520,8 @@ an agent works, with a `description` added:
 - `args`, `env`, `cwd` (absolute): optional. `env` is added to the hub's own
   environment; a value may take variables of the hub's own, `${VAR}` or
   `${VAR:-fallback}`, filled in each time the server starts
-  (`"PATH": "/opt/homebrew/bin:${PATH}"`). A `$` without `{` is just a `$`.
+  (`"PATH": "/opt/homebrew/bin:${PATH}"`). A `$` without `{` is just a `$`,
+  and `$${` is a literal `${`.
 - `secretEnv`: optional list of environment variables whose values are kept in
   the keyring instead of the config, e.g. `"secretEnv": ["GITHUB_TOKEN"]`.
   Store each with `mcp-hub set-token <name> <VAR>` (input hidden).
