@@ -39,6 +39,7 @@ url = "2"
 thiserror = "2"
 tokio-util = { version = "0.7", features = ["rt"] }
 process-wrap = { version = "10", default-features = false, features = ["tokio1", "process-group"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "preserve_order"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "5.2", features = ["rt-tokio-crypto-rust"] }

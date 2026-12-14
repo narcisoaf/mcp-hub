@@ -7,6 +7,7 @@ pub mod connect;
 pub mod expand;
 pub mod http;
 pub mod hub;
+pub mod import;
 pub mod login;
 pub mod oauth;
 pub mod results;

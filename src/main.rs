@@ -51,6 +51,10 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
             ),
             ("logout <server>", "delete stored credentials for a server"),
             (
+                "import [--write] [server ...]",
+                "the servers in your agents' own configs, as entries for the hub's",
+            ),
+            (
                 "set-token <server>",
                 "store a static bearer token for a \"bearer\" server",
             ),
@@ -691,6 +695,10 @@ async fn run(args: &[String]) -> Result<ExitCode> {
         } else {
             ExitCode::FAILURE
         });
+    }
+    if args.first().map(String::as_str) == Some("import") {
+        mcp_hub::import::import(&store, &args[1..]).await?;
+        return Ok(ExitCode::SUCCESS);
     }
     if args.first().map(String::as_str) == Some("stats") {
         show_stats(load_config()?, store, &args[1..]).await?;
