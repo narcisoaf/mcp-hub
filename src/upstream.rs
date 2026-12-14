@@ -33,9 +33,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{Auth, Endpoint, ServerConfig, StdioCommand};
 use crate::hub::hub_tools;
-use crate::oauth::{KeyringCredentialStore, secret_env_key};
+use crate::oauth::{KeyringCredentialStore, OAuthState, secret_env_key};
 use crate::secrets::SecretStore;
 use crate::stats::Stats;
+use rmcp::transport::auth::CredentialStore;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const LIST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -367,6 +368,10 @@ pub struct Upstream {
     /// The server serves skills (the MCP Skills extension), as last connected to, or as an
     /// earlier run saved.
     skills: AtomicBool,
+    /// For an `oauth` server: what its connections share about its credentials.
+    oauth: Arc<OAuthState>,
+    /// Set while the task that refreshes its OAuth tokens ahead of time runs.
+    keeping_signed_in: AtomicBool,
 }
 
 /// A copy of a `perAgent` server lent to one call.
@@ -468,6 +473,8 @@ impl Upstream {
             legacy: AtomicBool::new(false),
             protocol: std::sync::Mutex::new(None),
             skills: AtomicBool::new(false),
+            oauth: Arc::default(),
+            keeping_signed_in: AtomicBool::new(false),
         })
     }
 
@@ -810,30 +817,50 @@ impl Upstream {
                     .await
             }
             Auth::OAuth { .. } => {
-                // Read the keyring fresh on every connect: `mcp-hub login` may have run meanwhile.
-                let mut manager = AuthorizationManager::new(url)
-                    .await
-                    .map_err(|e| other(&e))?;
-                manager.set_credential_store(KeyringCredentialStore::new(self.store.clone(), name));
-                if !manager
-                    .initialize_from_store()
-                    .await
-                    .map_err(|e| other(&e))?
-                {
-                    return Err(UpstreamError::NeedsLogin(format!(
-                        "not logged in, run \"mcp-hub login {name}\""
-                    )));
+                let mut refreshed = false;
+                loop {
+                    // Read the keyring fresh on every connect: `mcp-hub login` may have run
+                    // meanwhile.
+                    let mut manager = AuthorizationManager::new(url)
+                        .await
+                        .map_err(|e| other(&e))?;
+                    manager.set_credential_store(self.credentials());
+                    if !manager
+                        .initialize_from_store()
+                        .await
+                        .map_err(|e| other(&e))?
+                    {
+                        return Err(UpstreamError::NeedsLogin(format!(
+                            "not logged in, run \"mcp-hub login {name}\""
+                        )));
+                    }
+                    let http = AuthClient::new(http_client(url), manager);
+                    let transport =
+                        StreamableHttpClientTransport::with_client(http, config.clone());
+                    let serving = self
+                        .handler()
+                        .serve_with_lifecycle(transport, lifecycle.clone())
+                        .await;
+                    // Turned down: the tokens may have been revoked before they expired.
+                    // Refresh them once and try again.
+                    if let Err(e) = &serving
+                        && e.is_authorization_required()
+                        && !refreshed
+                        && self.refresh_now(url).await.is_ok()
+                    {
+                        refreshed = true;
+                        continue;
+                    }
+                    if serving.is_ok() {
+                        self.keep_signed_in(url);
+                    }
+                    break serving;
                 }
-                let http = AuthClient::new(http_client(url), manager);
-                let transport = StreamableHttpClientTransport::with_client(http, config);
-                self.handler()
-                    .serve_with_lifecycle(transport, lifecycle)
-                    .await
             }
         };
         serving.map_err(|e| {
             if e.is_authorization_required() {
-                UpstreamError::NeedsLogin(format!("login expired, run \"mcp-hub login {name}\""))
+                UpstreamError::NeedsLogin(self.sign_in_hint())
             } else {
                 UpstreamError::Other(explain(&e))
             }
@@ -975,7 +1002,124 @@ impl Upstream {
     fn convert(&self, err: ServiceError) -> UpstreamError {
         match err {
             ServiceError::McpError(e) => UpstreamError::Mcp(e),
+            e if e.is_authorization_required() => UpstreamError::NeedsLogin(self.sign_in_hint()),
             e => UpstreamError::Other(e.to_string()),
+        }
+    }
+
+    /// What to do when the server turns the hub's credentials down.
+    fn sign_in_hint(&self) -> String {
+        let name = self.name();
+        match &self.server.auth {
+            Auth::OAuth { .. } => format!(
+                "{name} wants the hub to sign in again: the owner can run \"mcp-hub login {name}\""
+            ),
+            Auth::Bearer => format!(
+                "{name} turned its token down: the owner can store a new one with \"mcp-hub set-token {name}\""
+            ),
+            Auth::BearerFile(path) => format!(
+                "{name} turned down the token in {}: the owner can put a new one there",
+                path.display()
+            ),
+            Auth::None => format!(
+                "{name} asks for credentials, and the hub's config gives it none: the owner can \
+                 add \"oauth\": {{}} (or \"bearer\": true) to it, then sign in with \"mcp-hub login {name}\""
+            ),
+        }
+    }
+
+    fn credentials(&self) -> KeyringCredentialStore {
+        KeyringCredentialStore::with_state(self.store.clone(), self.name(), self.oauth.clone())
+    }
+
+    /// Refresh the OAuth tokens now, whether or not they are about to expire: the server
+    /// may have revoked them early.
+    async fn refresh_now(&self, url: &str) -> Result<(), rmcp::transport::AuthError> {
+        let mut manager = AuthorizationManager::new(url).await?;
+        manager.set_credential_store(self.credentials());
+        if !manager.initialize_from_store().await? {
+            return Err(rmcp::transport::AuthError::AuthorizationRequired);
+        }
+        manager.refresh_token().await.map(drop)
+    }
+
+    /// Once connected with OAuth: refresh its tokens in the background before they expire,
+    /// so that a server left alone for a while (or whose refresh tokens go stale unused)
+    /// still lets the hub in. Stops when there is nothing to refresh, or the server turned
+    /// the refresh token down.
+    fn keep_signed_in(&self, url: &str) {
+        if self.keeping_signed_in.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (me, url) = (self.me.clone(), url.to_owned());
+        let retry = self.timings.retry_delay.max(Duration::from_secs(60));
+        tokio::spawn(async move {
+            let mut wait_at_least = retry;
+            loop {
+                let Some(upstream) = me.upgrade() else { return };
+                let credentials = upstream.credentials().load().await;
+                let next = credentials.ok().flatten().and_then(|c| {
+                    crate::oauth::refresh_in(&c, crate::oauth::now_secs(), wait_at_least)
+                });
+                let Some(next) = next else {
+                    upstream.keeping_signed_in.store(false, Ordering::Release);
+                    return;
+                };
+                drop(upstream);
+                tokio::time::sleep(next).await;
+                let Some(upstream) = me.upgrade() else { return };
+                match upstream.refresh_now(&url).await {
+                    Ok(()) => {
+                        tracing::info!("[{}] refreshed its sign-in ahead of time", upstream.name());
+                        wait_at_least = retry;
+                    }
+                    Err(
+                        e @ (rmcp::transport::AuthError::AuthorizationRequired
+                        | rmcp::transport::AuthError::TokenRefreshRejected(_)),
+                    ) => {
+                        tracing::warn!(
+                            "[{}] cannot stay signed in ({e}): run \"mcp-hub login {}\"",
+                            upstream.name(),
+                            upstream.name()
+                        );
+                        upstream.keeping_signed_in.store(false, Ordering::Release);
+                        return;
+                    }
+                    // Offline, or the server is down: try again in a while, with what is kept.
+                    Err(e) => {
+                        tracing::warn!("[{}] refreshing its sign-in failed: {e}", upstream.name());
+                        wait_at_least = retry;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Whether the hub has what it needs to sign in to the server: "signedIn", "signedOut"
+    /// (nothing stored, or the server turned it down), or `None` for a server that takes
+    /// no credentials.
+    pub async fn sign_in(&self) -> Option<&'static str> {
+        let state = |ok: bool| Some(if ok { "signedIn" } else { "signedOut" });
+        let set = |key: String| async move { matches!(self.store.get(&key).await, Ok(Some(_))) };
+        match &self.server.auth {
+            Auth::OAuth { .. } => {
+                let credentials = self.credentials().load().await.ok().flatten();
+                let credentials = credentials.filter(|c| c.token_response.is_some());
+                state(credentials.is_some_and(|c| !self.oauth.rejected(c.token_received_at)))
+            }
+            Auth::Bearer => state(set(format!("{}:bearer", self.name())).await),
+            Auth::BearerFile(path) => state(crate::secrets::read_secret_file(path).is_ok()),
+            Auth::None => match &self.server.endpoint {
+                Endpoint::Stdio(stdio) if !stdio.secret_env.is_empty() => {
+                    for var in &stdio.secret_env {
+                        if !set(secret_env_key(self.name(), var)).await {
+                            return state(false);
+                        }
+                    }
+                    state(true)
+                }
+                _ => None,
+            },
         }
     }
 
@@ -1353,6 +1497,24 @@ impl Upstream {
     }
 
     async fn call_own(
+        &self,
+        params: CallToolRequestParams,
+        asks: Option<&ClientCapabilities>,
+        cancel: CancellationToken,
+    ) -> Result<CallToolResponse, UpstreamError> {
+        let first = self.call_once(params.clone(), asks, cancel.clone()).await;
+        // Turned down mid-session: the tokens may have been revoked before they expired.
+        // The call was not made, so it is safe to make it again with refreshed ones.
+        if let (Err(UpstreamError::NeedsLogin(_)), Auth::OAuth { .. }, Endpoint::Http(url)) =
+            (&first, &self.server.auth, &self.server.endpoint)
+            && self.refresh_now(url.as_str()).await.is_ok()
+        {
+            return self.call_once(params, asks, cancel).await;
+        }
+        first
+    }
+
+    async fn call_once(
         &self,
         params: CallToolRequestParams,
         asks: Option<&ClientCapabilities>,

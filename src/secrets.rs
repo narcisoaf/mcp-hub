@@ -30,6 +30,9 @@ pub enum SecretStore {
     Memory(Arc<Mutex<HashMap<String, String>>>),
 }
 
+/// In a memory store: writes fail while it is there. Not a key [`check_key`] lets through.
+const FAIL_WRITES: &str = "!fail-writes";
+
 fn check_key(key: &str) -> Result<()> {
     let ok = (1..=128).contains(&key.len())
         && key.bytes().enumerate().all(|(i, b)| {
@@ -85,6 +88,17 @@ impl SecretStore {
         SecretStore::Memory(Arc::default())
     }
 
+    /// For tests: a memory store whose writes fail (with `on`) as a locked keyring's would.
+    pub fn fail_writes(&self, on: bool) {
+        if let SecretStore::Memory(m) = self {
+            let mut m = m.lock().unwrap();
+            match on {
+                true => m.insert(FAIL_WRITES.into(), String::new()),
+                false => m.remove(FAIL_WRITES),
+            };
+        }
+    }
+
     pub async fn get(&self, key: &str) -> Result<Option<String>> {
         check_key(key)?;
         match self {
@@ -100,7 +114,11 @@ impl SecretStore {
             SecretStore::Os => os::set(key, value).await,
             SecretStore::Files(dir) => files::set(dir, key, value),
             SecretStore::Memory(m) => {
-                m.lock().unwrap().insert(key.to_owned(), value.to_owned());
+                let mut m = m.lock().unwrap();
+                if m.contains_key(FAIL_WRITES) {
+                    bail!("the store is locked");
+                }
+                m.insert(key.to_owned(), value.to_owned());
                 Ok(())
             }
         }

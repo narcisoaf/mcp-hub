@@ -132,6 +132,7 @@ impl Endpoint {
                     skills: report.skills,
                     unlisted: report.unlisted,
                     missing: report.missing,
+                    auth: report.sign_in.map(String::from),
                 })
                 .collect();
             let body = serde_json::to_vec(&servers).unwrap_or_default();
@@ -290,6 +291,10 @@ pub struct ServerStatus {
     /// Tools the config names (in `tools` or `fixedArgs`) that it does not offer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    /// For a server that takes credentials: "signedIn" if the hub has them (and the server
+    /// did not turn them down), else "signedOut". Not from hubs before 0.12.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
 }
 
 /// Ask the hub on `port` how its servers are. `None` if no hub that can answer this runs

@@ -326,7 +326,9 @@ async fn status(config: Config, store: SecretStore, as_json: bool) -> Result<boo
                 let listed = upstream.list_tools().await;
                 let (tools, unlisted, missing) =
                     mcp_hub::hub::tool_report(&upstream.server, listed);
+                let auth = upstream.sign_in().await.map(String::from);
                 servers.push(http::ServerStatus {
+                    auth,
                     name: upstream.name().to_owned(),
                     tools: tools.as_ref().ok().copied(),
                     error: tools.err(),
@@ -820,6 +822,7 @@ mod tests {
             skills: Some(skills),
             unlisted: Vec::new(),
             missing: Vec::new(),
+            auth: None,
         };
         let servers = [
             server("a", vec!["deploy".into(), "mcp-hub".into()]),

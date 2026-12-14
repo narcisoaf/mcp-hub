@@ -51,6 +51,8 @@ struct Fake {
     /// read-only), "strict" (turns down calls without "q" as invalid params) and "picky"
     /// (turns them down with a validation error as its result).
     kinds: bool,
+    /// Turn down (401) requests without this bearer token, if set.
+    bearer: Option<Arc<std::sync::Mutex<String>>>,
 }
 
 /// The URI of the fake's skill.
@@ -297,6 +299,7 @@ async fn start_fake(fake: Fake) -> u16 {
     config.legacy_session_mode = false;
     config.json_response = true;
     config.allowed_hosts = vec![format!("127.0.0.1:{port}")];
+    let bearer = fake.bearer.clone();
     let service = Arc::new(StreamableHttpService::<
         Fake,
         rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
@@ -305,10 +308,30 @@ async fn start_fake(fake: Fake) -> u16 {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
             let service = service.clone();
+            let bearer = bearer.clone();
             tokio::spawn(async move {
-                let svc = hyper::service::service_fn(move |req| {
+                let svc = hyper::service::service_fn(move |req: hyper::Request<_>| {
                     let service = service.clone();
-                    async move { Ok::<_, std::convert::Infallible>(service.handle(req).await) }
+                    let wanted = bearer
+                        .as_ref()
+                        .map(|b| format!("Bearer {}", b.lock().unwrap()));
+                    let given = req.headers().get("authorization").cloned();
+                    let refused = wanted.is_some_and(|w| given.is_none_or(|g| g != w.as_str()));
+                    async move {
+                        if refused {
+                            let mut res = hyper::Response::new(http_body_util::Full::new(
+                                bytes::Bytes::new(),
+                            ));
+                            *res.status_mut() = hyper::StatusCode::UNAUTHORIZED;
+                            res.headers_mut().insert(
+                                "www-authenticate",
+                                "Bearer error=\"invalid_token\"".parse().unwrap(),
+                            );
+                            let res = res.map(http_body_util::BodyExt::boxed);
+                            return Ok::<_, std::convert::Infallible>(res);
+                        }
+                        Ok::<_, std::convert::Infallible>(service.handle(req).await)
+                    }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
@@ -2112,4 +2135,62 @@ async fn leaves_servers_out_by_folder() {
         }
         client.cancel().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn says_how_to_sign_in_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let dir = std::env::temp_dir().join(format!("mcp-hub-sign-in-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("token");
+    std::fs::write(&path, "one\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let accepted = Arc::new(std::sync::Mutex::new("one".to_string()));
+    let fake = Fake {
+        bearer: Some(accepted.clone()),
+        ..Fake::default()
+    };
+    let settings = json!({"bearerFile": path});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake, settings, Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+    let (text, error) = call_text(&client, "fake__auth", json!({})).await;
+    assert_eq!((text.as_str(), error), ("Bearer one", false));
+
+    // The server revokes the token: the agent learns what the owner has to do.
+    *accepted.lock().unwrap() = "two".into();
+    let (text, error) = call_text(&client, "fake__auth", json!({})).await;
+    assert!(error, "{text}");
+    assert!(
+        text.contains("fake turned down the token in") && text.contains("put a new one there"),
+        "{text}"
+    );
+    // A new token in the file is taken at the next call.
+    std::fs::write(&path, "two\n").unwrap();
+    let (text, error) = call_text(&client, "fake__auth", json!({})).await;
+    assert_eq!((text.as_str(), error), ("Bearer two", false));
+    client.cancel().await.unwrap();
+    let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+    assert_eq!(servers[0].auth.as_deref(), Some("signedIn"));
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // A server with a bearer token the hub does not have.
+    let (port, _shutdown, _serving) = serve_fake_with(
+        Fake::default(),
+        json!({"bearer": true}),
+        Timings::default(),
+        &store,
+    )
+    .await;
+    let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+    assert_eq!(servers[0].auth.as_deref(), Some("signedOut"));
+    let error = servers[0].error.as_deref().unwrap_or_default();
+    assert!(error.contains("mcp-hub set-token fake"), "{error}");
+    // One that takes none says nothing about signing in.
+    let (port, _shutdown, _serving) =
+        serve_fake_with(Fake::default(), json!({}), Timings::default(), &store).await;
+    let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+    assert_eq!(servers[0].auth, None);
 }

@@ -696,6 +696,8 @@ pub struct ServerReport {
     pub unlisted: Vec<String>,
     /// Tools the config names (in `tools` or `fixedArgs`) that it does not offer.
     pub missing: Vec<String>,
+    /// For a server that takes credentials: "signedIn" or "signedOut".
+    pub sign_in: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -975,6 +977,7 @@ impl Hub {
             let (tools, unlisted, missing) = tool_report(&u.server, listed);
             ServerReport {
                 name: u.name().to_owned(),
+                sign_in: u.sign_in().await,
                 tools,
                 protocol: u.protocol(),
                 skills: skills.map(|s| s.iter().map(|s| s.name().to_owned()).collect()),
@@ -1467,6 +1470,11 @@ impl ServerHandler for Hub {
                         e.message = format!("{}\n\n{hint}", e.message).into();
                     }
                     ("rpc_error", Some(code), Err(e))
+                }
+                Err(e @ UpstreamError::NeedsLogin(_)) => {
+                    tracing::warn!("[{}] tools/call {full_name}: {e}", upstream.name());
+                    let text = format!("mcp-hub: {e}");
+                    ("signed_out", Some(e.to_string()), Ok(note(text)))
                 }
                 Err(e) => {
                     tracing::warn!("[{}] tools/call {full_name} failed: {e}", upstream.name());
