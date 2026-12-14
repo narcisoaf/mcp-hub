@@ -24,6 +24,10 @@ usually `~/.config/mcp-hub/config.json`.
 
 ## Add a server
 
+0. If an agent on this machine already has the server in its own config,
+   `mcp-hub import` shows it as an entry for the hub (nothing changes until
+   `mcp-hub import --write <name>`, which also stores its secrets in the
+   keyring). Then go on from step 3.
 1. Find out how the server is reached and how it authenticates: a `url`
    (remote, over HTTP) or a `command` (a local program the hub starts). The
    server's docs usually show an entry for Claude Code or Cursor. The same entry
@@ -53,7 +57,8 @@ usually `~/.config/mcp-hub/config.json`.
    other agents may be busy, ask first.
 4. Logins are for the user to do, in a terminal. Ask them to run the command,
    and never ask for a secret in the chat:
-   - `mcp-hub login <server>` opens the browser for OAuth.
+   - `mcp-hub login <server>` opens the browser for OAuth. Over SSH, or with
+     no browser on the machine, `mcp-hub login <server> --paste`.
    - `mcp-hub set-token <server>` stores a bearer token, and
      `mcp-hub set-token <server> <VAR>` a `secretEnv` value. Both read the
      secret with hidden input.
@@ -78,6 +83,13 @@ and "Local (stdio) servers":
 - `perAgent` and `maxCopies`, which give each agent its own copy of a stateful
   local server
 - `maxMemoryMb`
+- `callTimeout` and `toolTimeouts`, how long calls may take
+- `headers`, extra HTTP headers, whose values may take `${VAR}` from the
+  hub's environment (as `env` values may)
+- `readOnly`, only the tools a server marks read-only
+- `onlyInFolders` and `skipInFolders`, servers only for agents working in
+  some folders, or not in them
+- `compactSchemas`, shorter tool definitions
 
 ## Connect an agent
 
@@ -96,6 +108,11 @@ and `mcp-hub headers` read it from the keyring.
   The agent gets the file's path and the result's beginning, and reads the rest
   from the file with `jq`, `grep` or a range of lines.
 - **Skills** of the upstream servers are passed on, as this one is.
+- **Arguments a server turns down** get the agent a line listing the arguments
+  the tool takes.
+- **Tool search**, for an agent whose `mcp-hub connect` has
+  `MCP_HUB_TOOL_SEARCH=1`: it gets `hub__tool_search` and `hub__tool_call`
+  instead of every tool (README: "Tool search").
 - **Questions for the user** from a tool ("input required", in MCP 2026-07-28)
   are passed on when the agent speaks 2026-07-28 too.
 
@@ -106,8 +123,9 @@ and `mcp-hub headers` read it from the keyring.
   - Linux: `journalctl --user -u mcp-hub -n 100`
   - macOS: `tail -n 100 ~/Library/Logs/mcp-hub.log`
 - **One server missing:** run `mcp-hub status`.
-  - "Log in" means the login is missing or expired, so the user runs
-    `mcp-hub login` or `mcp-hub set-token` again.
+  - "Log in" or "sign in again" means the login is missing or expired, so the
+    user runs `mcp-hub login` or `mcp-hub set-token` again (the message names
+    the command). `mcp-hub status --json` shows `"auth": "signedOut"` for it.
   - "Nothing listens on" means the program serving it is not running.
 - **A local server "cannot start":** the path is wrong, or the name is not in
   the service's `PATH`. The `stderr:` part of the message says why it exited.

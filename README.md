@@ -222,6 +222,20 @@ Edit `~/.config/mcp-hub/config.json` and add an entry under `servers`
 Each server is either a `url` (an HTTP server, below) or a `command` (a local
 stdio server, see [Local (stdio) servers](#local-stdio-servers)).
 
+**Servers your agents already have.** `mcp-hub import` reads the MCP servers set
+up in Claude Code (`~/.claude.json`, also the ones of each project), Claude
+Desktop, Cursor, Windsurf, Gemini CLI, VS Code and Codex, and shows them as
+entries for the hub's config, leaving out the hub itself and the servers the
+hub has. Nothing changes until you run `mcp-hub import --write` (or
+`mcp-hub import --write <name> ...` for some of them), which adds them to the
+config and keeps the old one as `config.json.bak`. Secrets never go in the
+config: an environment variable that holds one becomes a `secretEnv` and a
+bearer token `"bearer": true`, both stored in the keyring by the import; another
+header that holds one becomes `${VAR}`, for you to set where the hub runs. A
+server one project of Claude Code has gets `onlyInFolders` with that project.
+Check each entry, add a `description`, restart the hub, and take the servers
+out of the agents' configs.
+
 - `url`: `https`, or `http` on loopback (`127.0.0.1`, `localhost`) only.
 - `description`: agents see it in the hub's MCP instructions and use it to
   decide when to look for that server's tools. Keep it short and concrete: at
@@ -231,7 +245,11 @@ stdio server, see [Local (stdio) servers](#local-stdio-servers)).
 - Authentication, one of:
   - `"oauth": {}` for servers with OAuth (discovery plus dynamic client
     registration, as most hosted MCP servers do). Then log in:
-    `mcp-hub login <name>`, which opens your browser.
+    `mcp-hub login <name>`, which opens your browser. On a machine you reach
+    over SSH, `mcp-hub login <name> --paste` prints the link to open in a
+    browser anywhere; after you sign in that browser lands on a
+    `http://127.0.0.1:3051/callback?...` page that does not load, and you paste
+    its address back into the terminal. See [Signing in](#signing-in).
   - `"oauth": { "clientId": "http://127.0.0.1:3051/" }` for Home Assistant, which
     has no registration endpoint and uses a fixed IndieAuth client id.
   - `"oauth": { "scope": "..." }` to request specific scopes instead of the
@@ -309,6 +327,38 @@ stdio server, see [Local (stdio) servers](#local-stdio-servers)).
   its tools (`mcp-hub status` says why) rather than ask agents for something
   the hub then overrides. An argument may not be both fixed and the
   `folderArgument`.
+- `callTimeout`: optional, in seconds, how long a tool call may take, 300 by
+  default. `toolTimeouts`: optional, by tool (its own name), a time of its own
+  for some, as `"toolTimeouts": {"crawl": 900, "status": 10}`. A call past its
+  time ends with a note saying so (and a stdio server that then does not answer
+  a ping is restarted, as below). `callTimeout` is also accepted at the top
+  level, as every server's default.
+- `headers`: optional, for a `url` server, HTTP headers to send it on every
+  request, as `"headers": {"X-Org": "acme", "X-Api-Key": "${ACME_KEY}"}`. A value
+  may take environment variables of the hub's, `${VAR}` or `${VAR:-fallback}`,
+  filled in each time the hub connects, so the secret stays out of the config
+  (a `$` without `{` is just a `$`). Headers the protocol itself sets
+  (`Accept`, `Content-Type`, `Mcp-Session-Id`, `Mcp-Protocol-Version` and the
+  like) cannot be given, nor `Authorization` together with `oauth`, `bearer`
+  or `bearerFile`.
+- `readOnly`: optional, `true` to give agents only the tools the server marks
+  read-only (`readOnlyHint`). The others are neither listed nor callable, as
+  with `tools`; a tool the server does not mark either way is left out too.
+  For a server whose reads you want everywhere and whose writes you do not.
+- `onlyInFolders`, `skipInFolders`: optional, lists of folders (absolute, or
+  starting with `~/`). With `onlyInFolders`, only agents working in one of
+  those folders or below get the server; with `skipInFolders`, agents working
+  there do not. The folder is that of the agent's `mcp-hub connect`, as for
+  `folderArgument`: an agent set up with `headers` says none, so it gets no
+  server with `onlyInFolders`. One or the other, not both. A server left out
+  is out of the tool list and the instructions, and a call to it is refused
+  with a note saying why.
+- `compactSchemas`: optional, `true` to send agents shorter tool definitions:
+  the hub drops what says nothing in an input schema (`$schema`, a `title` that
+  only repeats the parameter's name, `"default": null` and the `null` choices
+  of optional parameters, which an agent leaves out anyway). Python servers
+  built on Pydantic gain the most. Also accepted at the top level. `mcp-hub
+  stats` counts the definitions it shortened.
 
 Then restart the hub and check it:
 
@@ -468,7 +518,9 @@ an agent works, with a `description` added:
 - `command`: an absolute path, or a program name looked up in `PATH`.
   (`"type": "stdio"`, as agents' configs often have, is accepted and ignored.)
 - `args`, `env`, `cwd` (absolute): optional. `env` is added to the hub's own
-  environment.
+  environment; a value may take variables of the hub's own, `${VAR}` or
+  `${VAR:-fallback}`, filled in each time the server starts
+  (`"PATH": "/opt/homebrew/bin:${PATH}"`). A `$` without `{` is just a `$`.
 - `secretEnv`: optional list of environment variables whose values are kept in
   the keyring instead of the config, e.g. `"secretEnv": ["GITHUB_TOKEN"]`.
   Store each with `mcp-hub set-token <name> <VAR>` (input hidden).
@@ -563,9 +615,11 @@ session gets its own:
 ## Day to day
 
     mcp-hub status             # can every upstream be reached? (asks the running hub)
-    mcp-hub status --json      # the same as JSON, for scripts (with each server's unlisted and missing tools)
+    mcp-hub status --json      # the same as JSON, for scripts (with each server's unlisted and missing tools, and "auth")
     mcp-hub stats              # what the hub did lately (see "Measurements")
     mcp-hub login <server>     # OAuth login in the browser (also to re-login)
+    mcp-hub login <server> --paste  # the same from a browser on another device
+    mcp-hub import [--write]   # the servers in your agents' own configs, for the hub's
     mcp-hub logout <server>    # delete stored credentials for a server
     mcp-hub set-token <server> # static token for a "bearer" server
     mcp-hub set-token <server> <VAR>  # a "secretEnv" value for a local server
@@ -612,6 +666,65 @@ servers' stderr is logged at `info` under the target `mcp_hub::stderr`, so
 Upstream logins (`login`, `set-token`) and `token --rotate` are picked up
 without a restart (a local server that is already running keeps its environment
 until it restarts). Config changes need one.
+
+### Signing in
+
+When a server turns the hub's credentials down, the agent is not left with an
+error code: the call ends with a note naming the server and the command that
+fixes it, which the agent can pass on to you, as
+
+    mcp-hub: sentry wants the hub to sign in again: the owner can run "mcp-hub login sentry"
+
+(`set-token` for a `bearer` server, the file for `bearerFile`). `mcp-hub status
+--json` gives each server that takes credentials an `"auth"` of `"signedIn"` or
+`"signedOut"`; `mcp-hub stats` counts such calls as `signed_out`.
+
+OAuth logins are kept alive by the hub:
+
+- An access token that expires is refreshed in the background ahead of time
+  (5 minutes before, or half-way for a short-lived one), not on the call that
+  finds it expired.
+- A server that turns an access token down gets one refresh and the call is
+  tried again, before the agent hears of it.
+- A refresh token the server rejects is kept, not deleted, and the server shows
+  as signed out until `mcp-hub login`: a passing fault on its side does not cost
+  the login.
+- When the keyring cannot store a refreshed token (locked, or its service
+  restarting), the hub keeps it in memory, uses it, and stores it at the next
+  chance, instead of losing the login; a newer one stored by `mcp-hub login`
+  meanwhile wins.
+
+### Tool search
+
+An agent can take the hub's tools in two of the hub's own instead of all of
+them: `hub__tool_search` finds tools by what they do (words of their name and
+description, or an exact name) and returns their full definitions, at most
+about 8,000 characters at a time; `hub__tool_call` calls one by name. The tools
+of `alwaysLoad` are still listed. That suits agents with no tool search of their
+own (Codex, Cursor, Claude Desktop) and many servers' tools: each turn then
+carries two definitions instead of hundreds. Claude Code searches tools by
+itself and does not need it.
+
+It is up to each agent: set `MCP_HUB_TOOL_SEARCH=1` in the environment of its
+`mcp-hub connect` (Codex: `env = { MCP_HUB_TOOL_SEARCH = "1" }` under
+`[mcp_servers.hub]`; JSON configs: `"env": {"MCP_HUB_TOOL_SEARCH": "1"}`), or send
+the header `x-mcp-hub-tool-search: 1`. Calls through `hub__tool_call` are
+recorded under the tool they call.
+
+### When a call goes wrong
+
+- A server that turns a call down for its arguments (a JSON-RPC
+  "invalid params" error, or a result that reads like a validation error) gets
+  the agent a line more, listing the arguments the tool takes, which are
+  required, their types and choices, so that the next try is right:
+
+      mcp-hub: fake__lookup takes these arguments, and no others: q (string, required); limit (integer); sort (one of "new", "old").
+
+- A call that runs out of time (`callTimeout`, `toolTimeouts`) ends with a note
+  saying after how long.
+- A call the config does not allow (`tools`, `readOnly`, a server left out in
+  this folder or by `skipWhenEnv`) is refused with a note saying why, and never
+  reaches the server.
 
 ### Measurements
 
@@ -692,7 +805,8 @@ state "off".
   new binary is in place; run the command it prints, then `mcp-hub check`. On
   macOS, look first for a Keychain dialog: the hub waits for it.
 - **One server missing**: `mcp-hub status`. A failure saying to log in means its
-  login is missing or expired: run `login` (or `set-token`) again. "Nothing
+  login is missing or expired: run `login` (or `set-token`) again; over SSH,
+  `login <server> --paste`. "Nothing
   listens on" means the program that serves it is not running, such as a desktop
   app that is closed.
 - **Local server fails with "cannot start"**: the `command` path is wrong, or a bare
