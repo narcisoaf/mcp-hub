@@ -47,6 +47,10 @@ struct Fake {
     /// Also list tools like a shop's: "search_products" (which asks agents about themselves,
     /// as Galaxus does) and "tricky" (its schema an `anyOf`).
     shop: bool,
+    /// Also list "lookup" (read-only, with nullable optional parameters), "remove" (not
+    /// read-only), "strict" (turns down calls without "q" as invalid params) and "picky"
+    /// (turns them down with a validation error as its result).
+    kinds: bool,
 }
 
 /// The URI of the fake's skill.
@@ -154,6 +158,30 @@ impl ServerHandler for Fake {
             tools.push(serde_json::from_value(search).unwrap());
             tools.push(serde_json::from_value(tricky).unwrap());
         }
+        if self.kinds {
+            let more = [
+                json!({"name": "lookup", "annotations": {"readOnlyHint": true},
+                    "inputSchema": {"$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object", "properties": {
+                        "q": {"type": "string", "title": "Q"},
+                        "limit": {"type": ["integer", "null"], "default": null, "title": "Limit"},
+                        "sort": {"anyOf": [{"type": "string", "enum": ["new", "old"]}, {"type": "null"}],
+                            "description": "Order"},
+                        "page_size": {"type": "integer", "title": "Page Size"},
+                        "tag": {"type": ["string", "null"]}},
+                    "required": ["q", "tag"]}}),
+                json!({"name": "remove", "annotations": {"readOnlyHint": false, "destructiveHint": true},
+                    "inputSchema": {"type": "object"}}),
+                json!({"name": "strict", "inputSchema": {"type": "object",
+                    "properties": {"q": {"type": "string"}, "n": {"type": "integer"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "mode": {"enum": ["a", "b"]}},
+                    "required": ["q"]}}),
+                json!({"name": "picky", "inputSchema": {"type": "object",
+                    "properties": {"q": {"type": "string"}}, "required": ["q"]}}),
+            ];
+            tools.extend(more.map(|t| serde_json::from_value(t).unwrap()));
+        }
         if self.wordy {
             let wordy = json!({
                 "name": "wordy",
@@ -211,6 +239,25 @@ impl ServerHandler for Fake {
         }
         if req.name == "fail" {
             return Err(ErrorData::invalid_params("upstream says no", None));
+        }
+        let has_q = req.arguments.as_ref().is_some_and(|a| a.contains_key("q"));
+        if req.name == "strict" && !has_q {
+            return Err(ErrorData::invalid_params("missing field `q`", None));
+        }
+        if req.name == "picky" && !has_q {
+            return Ok(CallToolResponse::Complete(CallToolResult::error(vec![
+                ContentBlock::text("Input validation error: 'q' is a required property"),
+            ])));
+        }
+        if req.name == "header" {
+            // The header the arguments name, as the hub sent it.
+            let name = req.arguments.as_ref().and_then(|a| a["name"].as_str());
+            let parts = context.extensions.get::<hyper::http::request::Parts>();
+            let header = parts.and_then(|p| p.headers.get(name.unwrap_or_default()));
+            let text = header.map_or("none", |h| h.to_str().unwrap()).to_owned();
+            return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                ContentBlock::text(text),
+            ])));
         }
         if req.name == "auth" {
             // The Authorization header the hub sent.
@@ -1742,7 +1789,11 @@ async fn call_text(
     let mut params = CallToolRequestParams::new(tool.to_owned());
     params.arguments = arguments.as_object().cloned();
     let result = client.call_tool(params).await.unwrap();
-    let text = result.content[0].as_text().unwrap().text.clone();
+    let texts = result.content.iter().filter_map(|c| c.as_text());
+    let text = texts
+        .map(|t| t.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     (text, result.is_error == Some(true))
 }
 
@@ -1877,4 +1928,188 @@ async fn reads_the_bearer_token_from_a_file() {
         "{error}"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn read_only_servers_get_only_read_only_tools() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let fake = Fake {
+        kinds: true,
+        ..Fake::default()
+    };
+    let settings = json!({"readOnly": true});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake, settings, Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
+    assert_eq!(names, ["fake__lookup"]);
+    let (text, error) = call_text(&client, "fake__lookup", json!({"q": "x"})).await;
+    assert_eq!((text.as_str(), error), (r#"lookup:{"q":"x"}"#, false));
+    // Not even an agent that guesses the name of one that writes gets to call it.
+    for tool in ["fake__remove", "fake__echo"] {
+        let (text, error) = call_text(&client, tool, json!({})).await;
+        assert!(error && text.contains("read-only here"), "{tool}: {text}");
+    }
+    client.cancel().await.unwrap();
+    let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+    assert_eq!(servers[0].tools, Some(1));
+    assert!(servers[0].unlisted.is_empty());
+}
+
+#[tokio::test]
+async fn compacts_schemas_when_asked() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let fake = Fake {
+        kinds: true,
+        ..Fake::default()
+    };
+    let settings = json!({"compactSchemas": true, "tools": ["lookup", "strict"]});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake, settings, Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+    let tools = client.list_all_tools().await.unwrap();
+    let schema = |name: &str| {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        serde_json::Value::Object((*tool.input_schema).clone())
+    };
+    assert_eq!(
+        schema("fake__lookup"),
+        json!({"type": "object", "properties": {
+            "q": {"type": "string"},
+            "limit": {"type": "integer"},
+            "sort": {"description": "Order", "type": "string", "enum": ["new", "old"]},
+            "page_size": {"type": "integer"},
+            // Required: an agent may have to say null.
+            "tag": {"type": ["string", "null"]}},
+        "required": ["q", "tag"]})
+    );
+    // Nothing to shorten: as the server has it.
+    assert_eq!(schema("fake__strict")["required"], json!(["q"]));
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn says_which_arguments_a_tool_takes() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let fake = Fake {
+        kinds: true,
+        ..Fake::default()
+    };
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake, json!({}), Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+    let tools = client.list_all_tools().await.unwrap();
+    assert!(tools.iter().any(|t| t.name == "fake__strict"));
+
+    let call = |name: &str, arguments: serde_json::Value| {
+        let mut params = CallToolRequestParams::new(name.to_owned());
+        params.arguments = arguments.as_object().cloned();
+        client.call_tool(params)
+    };
+    let error = call("fake__strict", json!({"query": "x"}))
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("missing field `q`"), "{text}");
+    assert!(
+        text.contains(
+            "fake__strict takes these arguments, and no others: q (string, required); n (integer); tags (array of string); mode (one of \"a\", \"b\")."
+        ),
+        "{text}"
+    );
+    let (text, error) = call_text(&client, "fake__picky", json!({"query": "x"})).await;
+    assert!(error, "{text}");
+    assert!(
+        text.contains("'q' is a required property")
+            && text.contains(
+                "fake__picky takes these arguments, and no others: q (string, required)."
+            ),
+        "{text}"
+    );
+    // A tool error about something else is left as it is.
+    let (text, _) = call_text(&client, "fake__picky", json!({"q": "x"})).await;
+    assert!(!text.contains("takes these arguments"), "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn sends_headers_from_the_config() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    // SAFETY: no other test reads or sets these variables.
+    unsafe { std::env::set_var("MCP_HUB_TEST_HEADER_VALUE", "from-env") };
+    let settings = json!({"headers": {
+        "X-Readonly": "${MCP_HUB_TEST_UNSET_VAR:-true}",
+        "X-From-Env": "v=${MCP_HUB_TEST_HEADER_VALUE}",
+    }});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(Fake::default(), settings, Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+    let (text, _) = call_text(&client, "fake__header", json!({"name": "x-readonly"})).await;
+    assert_eq!(text, "true");
+    let (text, _) = call_text(&client, "fake__header", json!({"name": "x-from-env"})).await;
+    assert_eq!(text, "v=from-env");
+    client.cancel().await.unwrap();
+
+    // Without the variable and no fallback, the server is not connected to at all.
+    let settings = json!({"headers": {"X-Key": "${MCP_HUB_TEST_UNSET_VAR}"}});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(Fake::default(), settings, Timings::default(), &store).await;
+    let servers = http::status(port, TOKEN).await.unwrap().unwrap();
+    let error = servers[0].error.as_deref().unwrap_or_default();
+    assert!(
+        error.contains("headers.X-Key: MCP_HUB_TEST_UNSET_VAR is not set"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn times_out_a_tool_as_its_config_says() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let settings = json!({"callTimeout": 60, "toolTimeouts": {"sleep": 1}});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(Fake::default(), settings, Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+    let (text, error) = call_text(&client, "fake__sleep", json!({"ms": 3000})).await;
+    assert!(error && text.contains("timed out after 1s"), "{text}");
+    let (text, error) = call_text(&client, "fake__sleep", json!({"ms": 10})).await;
+    assert!(!error, "{text}");
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn leaves_servers_out_by_folder() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    // Tests run in the crate's folder, which `mcp-hub connect` says the agent works in.
+    let here = std::env::current_dir().unwrap();
+    for (settings, served) in [
+        (json!({"onlyInFolders": [here]}), true),
+        (json!({"onlyInFolders": [here.join("elsewhere")]}), false),
+        (json!({"skipInFolders": [here.parent().unwrap()]}), false),
+        (json!({"skipInFolders": ["/nowhere"]}), true),
+    ] {
+        let (port, _shutdown, _serving) = serve_fake_with(
+            Fake::default(),
+            settings.clone(),
+            Timings::default(),
+            &store,
+        )
+        .await;
+        let client = modern_agent(port, store.clone()).await;
+        let tools = client.list_all_tools().await.unwrap();
+        let listed = tools.iter().any(|t| t.name == "fake__echo");
+        assert_eq!(listed, served, "{settings}");
+        let (text, error) = call_text(&client, "fake__echo", json!({})).await;
+        assert_eq!(!error, served, "{settings}: {text}");
+        if !served {
+            assert!(text.contains("left out of this session in /"), "{text}");
+        }
+        client.cancel().await.unwrap();
+    }
 }

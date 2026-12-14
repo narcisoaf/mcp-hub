@@ -498,13 +498,15 @@ impl Upstream {
     fn fingerprint(&self) -> String {
         let s = &self.server;
         let about = format!(
-            "{} {:?} {:?} {:?} {:?} {:?}",
+            "{} {:?} {:?} {:?} {:?} {:?} {} {}",
             env!("CARGO_PKG_VERSION"),
             s.endpoint,
             s.auth,
             s.max_description,
             s.tools,
-            s.fixed_args
+            s.fixed_args,
+            s.read_only,
+            s.compact_schemas
         );
         let digest = <sha2::Sha256 as sha2::Digest>::digest(about.as_bytes());
         digest.iter().map(|b| format!("{b:02x}")).collect()
@@ -683,7 +685,12 @@ impl Upstream {
     ) -> Result<(Client, Option<u32>), UpstreamError> {
         let name = &self.server.name;
         let mut cmd = tokio::process::Command::new(&stdio.command);
-        cmd.args(&stdio.args).envs(&stdio.env);
+        cmd.args(&stdio.args);
+        for (var, value) in &stdio.env {
+            let value = crate::expand::expand(value)
+                .map_err(|e| UpstreamError::Other(format!("env.{var}: {e}")))?;
+            cmd.env(var, value);
+        }
         if let Some(dir) = &stdio.cwd {
             // Checked here, as a missing cwd would otherwise be reported as a missing command.
             if !dir.is_dir() {
@@ -757,7 +764,17 @@ impl Upstream {
     ) -> Result<Client, UpstreamError> {
         let name = &self.server.name;
         let other = |e: &dyn std::fmt::Display| UpstreamError::Other(e.to_string());
-        let config = StreamableHttpClientTransportConfig::with_uri(url);
+        let mut headers = HashMap::new();
+        for (header, value) in &self.server.headers {
+            let value = crate::expand::expand(value)
+                .map_err(|e| UpstreamError::Other(format!("headers.{header}: {e}")))?;
+            let bad = |what: &str| UpstreamError::Other(format!("headers.{header}: {what}"));
+            headers.insert(
+                header.parse().map_err(|_| bad("not a header name"))?,
+                value.parse().map_err(|_| bad("not a valid header value"))?,
+            );
+        }
+        let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
         let serving = match &self.server.auth {
             Auth::None => {
                 let transport =
@@ -1033,8 +1050,10 @@ impl Upstream {
                             "ms": started.elapsed().as_millis() as u64,
                             "tools": listed.tools.len(),
                             "bytes": size(&listed.tools),
-                            "bytesBeforeCuts": (!listed.full.is_empty()).then(|| size(&tools)),
+                            "bytesBeforeCuts": (!listed.full.is_empty() || listed.compacted > 0)
+                                .then(|| size(&tools)),
                             "toolsCut": (!listed.full.is_empty()).then_some(listed.full.len()),
+                            "schemasCompacted": (listed.compacted > 0).then_some(listed.compacted),
                         }),
                     );
                     let cached = CachedTools {
@@ -1344,7 +1363,8 @@ impl Upstream {
             // The server just (re)started, maybe as another version: ask for its tools again.
             self.refresh();
         }
-        let limit = self.timings.call_timeout;
+        let limit = self.server.timeout_for(&params.name);
+        let limit = limit.unwrap_or(self.timings.call_timeout);
         let call = tokio::time::timeout(limit, send_call(&lease.peer, params, asks));
         tokio::select! {
             result = call => match result {

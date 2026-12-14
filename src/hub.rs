@@ -140,7 +140,14 @@ impl Client {
     }
 
     fn skips(&self, upstream: &Upstream) -> bool {
-        self.skip.iter().any(|name| name == upstream.name())
+        self.skip.iter().any(|name| name == upstream.name()) || self.outside(upstream)
+    }
+
+    /// Whether the folder this agent works in leaves `upstream` out (`onlyInFolders`,
+    /// `skipInFolders`).
+    fn outside(&self, upstream: &Upstream) -> bool {
+        let folder = self.folder.as_deref().map(std::path::Path::new);
+        !upstream.server.serves_folder(folder)
     }
 }
 
@@ -244,6 +251,18 @@ pub(crate) struct Listed {
     /// By hub name, the descriptions that were cut, in full: the tool's own under "",
     /// a parameter's under its name.
     pub full: HashMap<String, Vec<(String, String)>>,
+    /// How many input schemas `compactSchemas` made shorter.
+    pub compacted: usize,
+}
+
+/// Whether agents get `tool` of the server `config` is for: if its `tools` lists it and, for
+/// a `readOnly` server, the server marks it read-only.
+pub fn lets_through(config: &crate::config::ServerConfig, tool: &Tool) -> bool {
+    let read_only = || {
+        let hint = tool.annotations.as_ref().and_then(|a| a.read_only_hint);
+        hint == Some(true)
+    };
+    config.allows(&tool.name) && (!config.read_only || read_only())
 }
 
 /// An upstream's tools under their hub names: only those its `tools` lets through, without
@@ -258,9 +277,10 @@ pub(crate) fn hub_tools(
     let mut listed = Listed {
         tools: Vec::with_capacity(tools.len()),
         full: HashMap::new(),
+        compacted: 0,
     };
     for tool in tools {
-        if !config.allows(&tool.name) {
+        if !lets_through(config, tool) {
             continue;
         }
         let name = format!("{server}{SEP}{}", tool.name);
@@ -276,6 +296,15 @@ pub(crate) fn hub_tools(
                 .map_err(|e| format!("fixedArgs.{}: {e}", tool.name))?,
             None => tool.clone(),
         };
+        if config.compact_schemas {
+            let mut schema = Value::Object((*tool.input_schema).clone());
+            if compact_schema(&mut schema, true)
+                && let Value::Object(schema) = schema
+            {
+                tool.input_schema = Arc::new(schema);
+                listed.compacted += 1;
+            }
+        }
         if let Some(max) = config.max_description {
             let mut full = Vec::new();
             if let Some(text) = &mut tool.description
@@ -327,7 +356,201 @@ pub fn tool_report(
             missing.push(name.clone());
         }
     }
-    (Ok(tools.len() - unlisted.len()), unlisted, missing)
+    let count = tools.iter().filter(|t| lets_through(config, t)).count();
+    (Ok(count), unlisted, missing)
+}
+
+/// Whether a tool's error result says it was called with arguments it does not take.
+fn bad_arguments(result: &CallToolResult) -> bool {
+    const SIGNS: &[&str] = &[
+        "invalid argument",
+        "invalid params",
+        "invalid parameter",
+        "invalid input",
+        "input validation",
+        "validation error",
+        "unexpected keyword argument",
+        "unknown argument",
+        "unknown parameter",
+        "missing required",
+        "is a required property",
+        "required property",
+        "field required",
+        "additional properties",
+    ];
+    result.content.iter().take(3).any(|block| {
+        block.as_text().is_some_and(|t| {
+            let text: String = t.text.chars().take(2000).collect::<String>().to_lowercase();
+            SIGNS.iter().any(|sign| text.contains(sign))
+        })
+    })
+}
+
+/// "mcp-hub: <tool> takes: a (string, required), b (integer)", from its input schema; `None`
+/// for a schema without properties.
+fn accepted_arguments(hub_name: &str, schema: &JsonObject) -> Option<String> {
+    let Some(Value::Object(properties)) = schema.get("properties") else {
+        return None;
+    };
+    let required = |name: &str| {
+        let list = schema.get("required").and_then(Value::as_array);
+        list.is_some_and(|r| r.iter().any(|n| n.as_str() == Some(name)))
+    };
+    let kind = |p: &Value| -> Option<String> {
+        let p = p.as_object()?;
+        if let Some(values) = p.get("enum").and_then(Value::as_array) {
+            let values: Vec<String> = values.iter().take(8).map(|v| v.to_string()).collect();
+            return Some(format!("one of {}", values.join(", ")));
+        }
+        match p.get("type")? {
+            Value::String(t) if t == "array" => {
+                let item = p
+                    .get("items")
+                    .and_then(|i| i.get("type"))
+                    .and_then(Value::as_str);
+                Some(item.map_or("array".into(), |i| format!("array of {i}")))
+            }
+            Value::String(t) => Some(t.clone()),
+            Value::Array(ts) => {
+                let ts: Vec<&str> = ts.iter().filter_map(Value::as_str).collect();
+                Some(ts.join(" or "))
+            }
+            _ => None,
+        }
+    };
+    let arguments: Vec<String> = properties
+        .iter()
+        .map(|(name, p)| {
+            let mut about: Vec<String> = kind(p).into_iter().collect();
+            if required(name) {
+                about.push("required".into());
+            }
+            match about.is_empty() {
+                true => name.clone(),
+                false => format!("{name} ({})", about.join(", ")),
+            }
+        })
+        .collect();
+    if arguments.is_empty() {
+        return Some(format!("mcp-hub: {hub_name} takes no arguments."));
+    }
+    Some(format!(
+        "mcp-hub: {hub_name} takes these arguments, and no others: {}.",
+        arguments.join("; ")
+    ))
+}
+
+/// Make `schema` shorter where that changes nothing for an agent; says whether it did. For a
+/// parameter that is not required: `null` as one of its types, a `null` default, and a
+/// title that only repeats its name. Also `$schema` at the top. Leaves alone what it does not
+/// know for sure.
+fn compact_schema(schema: &mut Value, top: bool) -> bool {
+    let Value::Object(members) = schema else {
+        return false;
+    };
+    let mut changed = top && members.remove("$schema").is_some();
+    let required: Vec<String> = members
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|r| {
+            r.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(Value::Object(properties)) = members.get_mut("properties") {
+        for (name, property) in properties.iter_mut() {
+            if !required.contains(name) {
+                changed |= optional_without_null(property);
+            }
+            if let Value::Object(p) = property
+                && let Some(Value::String(title)) = p.get("title")
+                && same_words(title, name)
+            {
+                p.remove("title");
+                changed = true;
+            }
+            changed |= compact_schema(property, false);
+        }
+    }
+    for key in ["$defs", "definitions"] {
+        if let Some(Value::Object(defs)) = members.get_mut(key) {
+            for def in defs.values_mut() {
+                changed |= compact_schema(def, false);
+            }
+        }
+    }
+    for key in ["items", "additionalProperties", "not"] {
+        if let Some(sub) = members.get_mut(key) {
+            changed |= compact_schema(sub, false);
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems", "items"] {
+        if let Some(Value::Array(subs)) = members.get_mut(key) {
+            for sub in subs {
+                changed |= compact_schema(sub, false);
+            }
+        }
+    }
+    changed
+}
+
+/// For a parameter that may be left out: the `null` it may also be is one more way to leave
+/// it out, which agents do not need.
+fn optional_without_null(property: &mut Value) -> bool {
+    let Value::Object(p) = property else {
+        return false;
+    };
+    let mut changed = false;
+    if p.get("default").is_some_and(Value::is_null) {
+        p.remove("default");
+        changed = true;
+    }
+    if let Some(Value::Array(types)) = p.get_mut("type")
+        && types.len() > 1
+        && types.iter().any(|t| t == "null")
+    {
+        types.retain(|t| t != "null");
+        if types.len() == 1 {
+            let only = types.pop().unwrap();
+            p.insert("type".into(), only);
+        }
+        changed = true;
+    }
+    for key in ["anyOf", "oneOf"] {
+        let Some(Value::Array(branches)) = p.get(key) else {
+            continue;
+        };
+        let is_null = |b: &Value| *b == json!({"type": "null"});
+        if branches.len() < 2 || !branches.iter().any(is_null) {
+            continue;
+        }
+        let rest: Vec<Value> = branches.iter().filter(|b| !is_null(b)).cloned().collect();
+        if let [Value::Object(only)] = &rest[..] {
+            // Merged into the parameter itself, unless that would put one keyword twice.
+            if only.keys().all(|k| !p.contains_key(k)) {
+                p.remove(key);
+                p.extend(only.clone());
+                changed = true;
+                continue;
+            }
+        }
+        p.insert(key.into(), Value::Array(rest));
+        changed = true;
+    }
+    changed
+}
+
+/// A title like "User Id" for a parameter named "user_id" says nothing more.
+fn same_words(title: &str, name: &str) -> bool {
+    let words = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    words(title) == words(name)
 }
 
 /// Schema keywords next to which removing a property may change what the schema means, or
@@ -903,6 +1126,20 @@ impl Hub {
         let upstream = self.upstreams.iter().find(|u| u.name() == server)?;
         Some((upstream, tool.to_owned()))
     }
+
+    /// Whether `upstream`'s tools as the hub lists them have one named `hub_name`.
+    async fn lists(&self, upstream: &Upstream, hub_name: &str) -> bool {
+        let tools = upstream.tools().await;
+        tools.is_some_and(|tools| tools.iter().any(|t| t.name == hub_name))
+    }
+
+    /// For a call to `hub_name` the server turned down for its arguments: the arguments the
+    /// tool takes, as agents are shown it.
+    async fn accepted(&self, upstream: &Upstream, hub_name: &str) -> Option<String> {
+        let tools = upstream.tools().await?;
+        let tool = tools.iter().find(|t| t.name == hub_name)?;
+        accepted_arguments(hub_name, &tool.input_schema)
+    }
 }
 
 impl ServerHandler for Hub {
@@ -1143,15 +1380,27 @@ impl ServerHandler for Hub {
         let answering = request.input_responses.is_some() || request.request_state.is_some();
         let (outcome, error, response) = if client.skips(upstream) {
             let var = upstream.server.skip_when_env.as_deref();
-            let why = var
-                .map(|var| format!(" ({var} is set)"))
-                .unwrap_or_default();
+            let why = match var {
+                _ if client.outside(upstream) => match &client.folder {
+                    Some(folder) => format!(" in {folder}, by the hub's config"),
+                    None => " for agents that do not say which folder they work in".into(),
+                },
+                Some(var) => format!(" ({var} is set)"),
+                None => String::new(),
+            };
             let text = format!(
                 "mcp-hub: {} is left out of this session{why}. \
                  Use the tools this session has of its own for it.",
                 upstream.name()
             );
             ("skipped", None, Ok(note(text)))
+        } else if upstream.server.read_only && !self.lists(upstream, &full_name).await {
+            let text = format!(
+                "mcp-hub: {} is read-only here, and \"{tool}\" is not a tool it marks \
+                 read-only (or the hub could not get its tools to check).",
+                upstream.name()
+            );
+            ("refused", None, Ok(note(text)))
         } else if !upstream.server.allows(&tool) {
             // Even if the agent guessed the name of a tool it was never shown.
             let text = format!(
@@ -1179,6 +1428,12 @@ impl ServerHandler for Hub {
             match upstream.call_tool_for(request, caller, context.ct).await {
                 Ok(CallToolResponse::Complete(mut result)) => {
                     without_server_info(&mut result.meta);
+                    if result.is_error == Some(true)
+                        && bad_arguments(&result)
+                        && let Some(hint) = self.accepted(upstream, &full_name).await
+                    {
+                        result.content.push(ContentBlock::text(hint));
+                    }
                     (cut, compacted) = self.shrink(upstream, &tool, &mut result);
                     let outcome = match result.is_error {
                         Some(true) => "tool_error",
@@ -1204,8 +1459,14 @@ impl ServerHandler for Hub {
                 }
                 Ok(response) => ("ok", None, Ok(response)),
                 // Its message may repeat what was asked: only the code is recorded.
-                Err(UpstreamError::Mcp(e)) => {
-                    ("rpc_error", Some(format!("code {}", e.code.0)), Err(e))
+                Err(UpstreamError::Mcp(mut e)) => {
+                    let code = format!("code {}", e.code.0);
+                    if e.code == rmcp::model::ErrorCode::INVALID_PARAMS
+                        && let Some(hint) = self.accepted(upstream, &full_name).await
+                    {
+                        e.message = format!("{}\n\n{hint}", e.message).into();
+                    }
+                    ("rpc_error", Some(code), Err(e))
                 }
                 Err(e) => {
                     tracing::warn!("[{}] tools/call {full_name} failed: {e}", upstream.name());

@@ -4,6 +4,7 @@
 pub mod activity;
 pub mod config;
 pub mod connect;
+pub mod expand;
 pub mod http;
 pub mod hub;
 pub mod login;

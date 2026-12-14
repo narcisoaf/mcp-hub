@@ -57,6 +57,22 @@ pub struct ServerConfig {
     /// By tool (its own name): arguments the hub sets on every call, and leaves out of the
     /// tool's input schema. A `null` value means the argument is removed from every call.
     pub fixed_args: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// How long a call to this server's tools may take. `None` takes the hub's default.
+    pub call_timeout: Option<Duration>,
+    /// By tool (its own name): how long a call to it may take, over `call_timeout`.
+    pub tool_timeouts: BTreeMap<String, Duration>,
+    /// For a url server: HTTP headers sent with every request, `${VAR}` in their values
+    /// filled in from the hub's environment when it connects.
+    pub headers: BTreeMap<String, String>,
+    /// Only the tools the server marks read-only (`readOnlyHint`) are listed and callable.
+    pub read_only: bool,
+    /// Agents get this server only when they work in one of these folders (or below).
+    pub only_in_folders: Vec<PathBuf>,
+    /// Agents that work in one of these folders (or below) do not get this server.
+    pub skip_in_folders: Vec<PathBuf>,
+    /// Shorten tool input schemas where it changes nothing for agents: `null` as an
+    /// alternative type of a parameter that is not required, and the like.
+    pub compact_schemas: bool,
 }
 
 /// Unless `maxResult` says otherwise: about 10,000 tokens. Agents have limits of their own,
@@ -123,6 +139,26 @@ impl ServerConfig {
             .is_none_or(|tools| tools.iter().any(|t| t == tool))
     }
 
+    /// How long a call to `tool` (its own name) may take, if the config says.
+    pub fn timeout_for(&self, tool: &str) -> Option<Duration> {
+        self.tool_timeouts.get(tool).copied().or(self.call_timeout)
+    }
+
+    /// Whether an agent working in `folder` gets this server, as far as the folder goes.
+    /// Without a folder, only a server limited to some folders is left out.
+    pub fn serves_folder(&self, folder: Option<&std::path::Path>) -> bool {
+        let within = |dirs: &[PathBuf], folder: &std::path::Path| {
+            dirs.iter().any(|dir| folder.starts_with(dir))
+        };
+        match folder {
+            None => self.only_in_folders.is_empty(),
+            Some(folder) => {
+                (self.only_in_folders.is_empty() || within(&self.only_in_folders, folder))
+                    && !within(&self.skip_in_folders, folder)
+            }
+        }
+    }
+
     /// For a `perAgent` server: how many copies may run at once.
     pub fn per_agent(&self) -> Option<usize> {
         match &self.endpoint {
@@ -171,6 +207,10 @@ struct RawConfig {
     compact_results: Option<bool>,
     /// The hub's own skill, and each server's unless it says otherwise.
     skills: Option<bool>,
+    /// Seconds. Each server can set its own.
+    call_timeout: Option<u64>,
+    /// Each server can say otherwise.
+    compact_schemas: Option<bool>,
     activity: Option<RawActivity>,
     #[serde(default)]
     servers: serde_json::Map<String, serde_json::Value>,
@@ -209,6 +249,15 @@ struct RawServer {
     skills: Option<bool>,
     tools: Option<Vec<String>>,
     fixed_args: Option<BTreeMap<String, serde_json::Map<String, serde_json::Value>>>,
+    /// Seconds.
+    call_timeout: Option<u64>,
+    /// Seconds, by tool.
+    tool_timeouts: Option<BTreeMap<String, u64>>,
+    headers: Option<BTreeMap<String, String>>,
+    read_only: Option<bool>,
+    only_in_folders: Option<Vec<String>>,
+    skip_in_folders: Option<Vec<String>>,
+    compact_schemas: Option<bool>,
     description: Option<String>,
     oauth: Option<RawOAuth>,
     bearer: Option<bool>,
@@ -271,6 +320,50 @@ fn valid_argument_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Headers the hub, or the MCP client in it, sets: a config cannot.
+const RESERVED_HEADERS: &[&str] = &[
+    "accept",
+    "content-type",
+    "content-length",
+    "host",
+    "connection",
+    "transfer-encoding",
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "last-event-id",
+];
+
+/// Absolute folders, or ones under the home folder written as `~/...`, without a `/` at
+/// the end. Matched by whole path components.
+fn folders(at: &str, dirs: Option<Vec<String>>) -> Result<Vec<PathBuf>> {
+    let Some(dirs) = dirs else {
+        return Ok(Vec::new());
+    };
+    if dirs.is_empty() {
+        bail!("{at}: expected at least one folder");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    dirs.into_iter()
+        .map(|dir| {
+            let path = match dir.strip_prefix("~/") {
+                Some(rest) => match &home {
+                    Some(home) => home.join(rest),
+                    None => bail!("{at}: \"{dir}\" starts with ~/ and HOME is not set"),
+                },
+                None if dir.starts_with('/') => PathBuf::from(&dir),
+                None => bail!("{at}: \"{dir}\" is not an absolute path (or one starting with ~/)"),
+            };
+            if path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                bail!("{at}: \"{dir}\" has .. in it");
+            }
+            Ok(path.components().collect())
+        })
+        .collect()
+}
+
 fn parse_stdio(at: &str, s: RawServer, command: String) -> Result<StdioCommand> {
     if s.oauth.is_some() || s.bearer.is_some() || s.bearer_file.is_some() {
         bail!(
@@ -287,6 +380,9 @@ fn parse_stdio(at: &str, s: RawServer, command: String) -> Result<StdioCommand> 
     let env = s.env.unwrap_or_default();
     if let Some(name) = env.keys().find(|k| k.is_empty() || k.contains(['=', '\0'])) {
         bail!("{at}.env: invalid variable name \"{name}\"");
+    }
+    for (name, value) in &env {
+        crate::expand::check(value).map_err(|e| anyhow::anyhow!("{at}.env.{name}: {e}"))?;
     }
     let secret_env = s.secret_env.unwrap_or_default();
     for (i, name) in secret_env.iter().enumerate() {
@@ -360,6 +456,11 @@ pub fn parse_config(text: &str) -> Result<Config> {
         max => Ok(max),
     };
     let default_max_result = max_result("", raw.max_result)?;
+    let seconds = |at: &str, secs: Option<u64>| match secs {
+        Some(0) => bail!("{at}: expected a number of seconds above 0"),
+        secs => Ok(secs.map(Duration::from_secs)),
+    };
+    let default_call_timeout = seconds("callTimeout", raw.call_timeout)?;
     let activity = match raw.activity {
         Some(a) if !a.dir.starts_with('/') => bail!("activity.dir: expected an absolute path"),
         a => a.map(|a| PathBuf::from(a.dir)),
@@ -447,6 +548,52 @@ pub fn parse_config(text: &str) -> Result<Config> {
                 }
             }
         }
+        let call_timeout = seconds(&format!("{at}.callTimeout"), s.call_timeout.take())?;
+        let call_timeout = call_timeout.or(default_call_timeout);
+        let mut tool_timeouts = BTreeMap::new();
+        for (tool, secs) in s.tool_timeouts.take().unwrap_or_default() {
+            if !valid_tool_name(&tool) {
+                bail!("{at}.toolTimeouts: \"{tool}\" is not a tool name");
+            }
+            if unlisted(&tool) {
+                bail!("{at}.toolTimeouts: \"{tool}\" is not in the server's tools");
+            }
+            let secs = seconds(&format!("{at}.toolTimeouts.{tool}"), Some(secs))?;
+            tool_timeouts.insert(tool, secs.unwrap());
+        }
+        let read_only = s.read_only.take().unwrap_or(false);
+        let compact_schemas = s.compact_schemas.take();
+        let compact_schemas = compact_schemas.or(raw.compact_schemas).unwrap_or(false);
+        let only_in_folders = folders(&format!("{at}.onlyInFolders"), s.only_in_folders.take())?;
+        let skip_in_folders = folders(&format!("{at}.skipInFolders"), s.skip_in_folders.take())?;
+        if !only_in_folders.is_empty() && !skip_in_folders.is_empty() {
+            bail!("{at}: use either onlyInFolders or skipInFolders, not both");
+        }
+        let headers = s.headers.take().unwrap_or_default();
+        if !headers.is_empty() && s.url.is_none() {
+            bail!("{at}.headers: only applies to url servers");
+        }
+        for (header, value) in &headers {
+            let lower = header.to_ascii_lowercase();
+            if header.parse::<hyper::http::HeaderName>().is_err() {
+                bail!("{at}.headers: \"{header}\" is not a header name");
+            }
+            if RESERVED_HEADERS.contains(&lower.as_str()) {
+                bail!("{at}.headers: \"{header}\" is set by the hub itself");
+            }
+            if lower == "authorization"
+                && (s.bearer.is_some() || s.bearer_file.is_some() || s.oauth.is_some())
+            {
+                bail!(
+                    "{at}.headers: Authorization is set by the server's oauth, bearer or bearerFile"
+                );
+            }
+            crate::expand::check(value)
+                .map_err(|e| anyhow::anyhow!("{at}.headers.{header}: {e}"))?;
+            if value.contains(['\r', '\n']) {
+                bail!("{at}.headers.{header}: a value cannot span lines");
+            }
+        }
         let skip_when_env = s.skip_when_env.take();
         if let Some(var) = &skip_when_env
             && !valid_secret_env_name(var)
@@ -526,6 +673,13 @@ pub fn parse_config(text: &str) -> Result<Config> {
             skills,
             tools,
             fixed_args,
+            call_timeout,
+            tool_timeouts,
+            headers,
+            read_only,
+            only_in_folders,
+            skip_in_folders,
+            compact_schemas,
         });
     }
     Ok(Config {
@@ -717,6 +871,62 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         for (json, why) in [
+            (
+                r#"{"servers":{"a":{"url":"https://a/","callTimeout":0}}}"#,
+                "callTimeout of 0",
+            ),
+            (
+                r#"{"callTimeout":0,"servers":{}}"#,
+                "default callTimeout of 0",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","tools":["x"],"toolTimeouts":{"y":5}}}}"#,
+                "toolTimeouts for an unlisted tool",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","toolTimeouts":{"x":0}}}}"#,
+                "toolTimeouts of 0",
+            ),
+            (
+                r#"{"servers":{"a":{"command":"x","headers":{"X-A":"1"}}}}"#,
+                "headers on a command server",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","headers":{"Mcp-Session-Id":"1"}}}}"#,
+                "reserved header",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","headers":{"bad name":"1"}}}}"#,
+                "bad header name",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","bearer":true,"headers":{"Authorization":"x"}}}}"#,
+                "Authorization header with bearer",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","headers":{"X-A":"${OPEN"}}}}"#,
+                "unclosed reference in a header",
+            ),
+            (
+                r#"{"servers":{"a":{"command":"x","env":{"A":"${1}"}}}}"#,
+                "bad reference in env",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","onlyInFolders":["rel/dir"]}}}"#,
+                "relative folder",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","onlyInFolders":[]}}}"#,
+                "no folders",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","skipInFolders":["/a/../b"]}}}"#,
+                ".. in a folder",
+            ),
+            (
+                r#"{"servers":{"a":{"url":"https://a/","onlyInFolders":["/a"],"skipInFolders":["/b"]}}}"#,
+                "onlyInFolders and skipInFolders",
+            ),
             (
                 r#"{"servers":{"a_b":{"url":"https://x/"}}}"#,
                 "underscore in name",
@@ -958,5 +1168,40 @@ mod tests {
             stdio.env_files["GITHUB_TOKEN"],
             PathBuf::from("/etc/gh/token")
         );
+    }
+
+    #[test]
+    fn timeouts_headers_and_folders() {
+        let c = parse_config(
+            r#"{"callTimeout":120,"compactSchemas":true,"servers":{
+                "gh":{"url":"https://gh/","callTimeout":30,"toolTimeouts":{"slow":600},
+                    "headers":{"X-MCP-Readonly":"${GH_RO:-true}"},"readOnly":true,
+                    "compactSchemas":false},
+                "local":{"command":"x","env":{"A":"${HOME}"},"onlyInFolders":["/srv/work/","~/code"]},
+                "other":{"url":"https://o/","skipInFolders":["/srv/private"]}
+            }}"#,
+        )
+        .unwrap();
+        let [gh, local, other] = &c.servers[..] else {
+            panic!()
+        };
+        let secs = |n| Some(Duration::from_secs(n));
+        assert_eq!(gh.timeout_for("slow"), secs(600));
+        assert_eq!(gh.timeout_for("fast"), secs(30));
+        assert_eq!(local.timeout_for("x"), secs(120));
+        assert!(gh.read_only && !local.read_only);
+        assert!(!gh.compact_schemas && local.compact_schemas);
+        assert_eq!(gh.headers["X-MCP-Readonly"], "${GH_RO:-true}");
+        let path = std::path::Path::new;
+        assert!(local.serves_folder(Some(path("/srv/work"))));
+        assert!(local.serves_folder(Some(path("/srv/work/a/b"))));
+        assert!(!local.serves_folder(Some(path("/srv/workshop"))));
+        assert!(!local.serves_folder(None));
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        assert!(local.serves_folder(Some(&home.join("code/x"))));
+        assert!(other.serves_folder(None));
+        assert!(other.serves_folder(Some(path("/srv/work"))));
+        assert!(!other.serves_folder(Some(path("/srv/private/x"))));
+        assert!(gh.serves_folder(None));
     }
 }
