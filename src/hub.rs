@@ -98,6 +98,8 @@ struct Client {
     /// What it can ask its user, if it speaks MCP 2026-07-28: the servers that speak it too
     /// may then ask it for input. See [`crate::upstream::Caller::asks`].
     asks: Option<rmcp::model::ClientCapabilities>,
+    /// Whether it asked for tool search instead of every tool: see [`crate::search`].
+    search: bool,
 }
 
 impl Client {
@@ -118,6 +120,7 @@ impl Client {
             session: session(&http.headers),
             folder: folder(&http.headers),
             asks: modern.then(|| context.meta.client_capabilities()).flatten(),
+            search: crate::search::asked(&http.headers),
         }
     }
 
@@ -1033,7 +1036,15 @@ impl Hub {
 
     fn instructions_for(&self, client: &Client) -> String {
         let upstreams = self.upstreams.iter().filter(|u| !client.skips(u));
-        instructions_of(upstreams.map(|u| &u.server))
+        let mut text = instructions_of(upstreams.map(|u| &u.server));
+        if client.search {
+            text.push_str(&format!(
+                "\nThis session finds these tools with {} and calls them with {}.",
+                crate::search::SEARCH,
+                crate::search::CALL
+            ));
+        }
+        text
     }
 
     /// Every upstream's tools, from each one's cached list: see [`Upstream::tools`].
@@ -1041,8 +1052,24 @@ impl Hub {
         self.tools_for(&Client::default()).await.0
     }
 
-    /// The tools `client` gets, and their version (see [`Hub::tools_version`]).
+    /// The tools `client` gets, and their version (see [`Hub::tools_version`]). With tool
+    /// search, only the hub's own tools and those to load up front (`alwaysLoad`).
     async fn tools_for(&self, client: &Client) -> (Vec<Tool>, String) {
+        let (mut tools, version) = self.every_tool_for(client).await;
+        if client.search {
+            let up_front = |tool: &Tool| {
+                let meta = tool.meta.as_ref();
+                tool.name == DESCRIBE || meta.is_some_and(|m| m.0.contains_key(ALWAYS_LOAD_META))
+            };
+            tools.retain(up_front);
+            tools.push(crate::search::search_tool());
+            tools.push(crate::search::call_tool());
+        }
+        (tools, version)
+    }
+
+    /// Every tool `client` may call, and their version.
+    async fn every_tool_for(&self, client: &Client) -> (Vec<Tool>, String) {
         let upstreams: Vec<_> = self.upstreams.iter().filter(|u| !client.skips(u)).collect();
         let lists = futures::future::join_all(upstreams.iter().map(|u| u.tools_as_of())).await;
         let count = lists.iter().map(|(l, _)| l.as_ref().map_or(0, |l| l.len()));
@@ -1201,6 +1228,7 @@ impl ServerHandler for Hub {
                 "skip": client.skipped(),
                 "ms": started.elapsed().as_millis() as u64,
                 "tools": tools.len(),
+                "search": client.search.then_some(true),
             }),
         );
         let mut result = ListToolsResult::with_all_items(tools);
@@ -1340,20 +1368,37 @@ impl ServerHandler for Hub {
         mut request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let mut via = None;
+        if request.name == crate::search::CALL {
+            let knows = |name: &str| {
+                name == DESCRIBE || name == crate::search::SEARCH || self.route(name).is_some()
+            };
+            match crate::search::unwrap_call(request.arguments.as_ref(), knows) {
+                Ok((name, arguments)) => {
+                    request.name = name.into();
+                    request.arguments = arguments;
+                    via = Some(crate::search::CALL);
+                }
+                Err(text) => return Ok(note(text)),
+            }
+        }
         let full_name = request.name.to_string();
-        if full_name == DESCRIBE {
+        if full_name == DESCRIBE || full_name == crate::search::SEARCH {
             let (client, started) = (Client::of(&context), Instant::now());
+            let own = full_name
+                .strip_prefix(&format!("hub{SEP}"))
+                .unwrap_or(&full_name);
             let activity = self.stats.activity();
-            let call = activity.call(
-                "hub",
-                "describe",
-                client.name.as_deref(),
-                client.session_tag(),
-            );
-            let text = self.describe(&client, request.arguments.as_ref()).await;
+            let call = activity.call("hub", own, client.name.as_deref(), client.session_tag());
+            let text = if full_name == DESCRIBE {
+                self.describe(&client, request.arguments.as_ref()).await
+            } else {
+                let (tools, _) = self.every_tool_for(&client).await;
+                crate::search::search(&tools, request.arguments.as_ref())
+            };
             let fields = json!({
                 "server": "hub",
-                "tool": "describe",
+                "tool": own,
                 "client": client.name,
                 "session": client.session_tag(),
                 "skip": client.skipped(),
@@ -1367,6 +1412,13 @@ impl ServerHandler for Hub {
             return Ok(CallToolResponse::Complete(result));
         }
         let Some((upstream, tool)) = self.route(&full_name) else {
+            if via.is_some() {
+                let text = format!(
+                    "mcp-hub: no tool is named \"{full_name}\": find one with {}.",
+                    crate::search::SEARCH
+                );
+                return Ok(note(text));
+            }
             return Err(ErrorData::invalid_params(
                 format!("Unknown tool: {full_name}"),
                 None,
@@ -1498,6 +1550,7 @@ impl ServerHandler for Hub {
                 "cut": cut,
                 "compacted": (compacted > 0).then_some(compacted),
                 "folder": folded.then_some(true),
+                "via": via,
                 "answering": answering.then_some(true),
         });
         call.end(&fields, cancel.is_cancelled());

@@ -1,4 +1,7 @@
 //! `mcp-hub login <server>`: OAuth in the browser, redirect to a one-shot loopback listener.
+//! `mcp-hub login <server> --paste`: for a machine whose browser is elsewhere (over SSH): the
+//! browser is sent to a loopback address where nothing listens, and the owner pastes that
+//! address back into the terminal.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -136,7 +139,90 @@ fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn login(config: &Config, store: &SecretStore, name: &str) -> Result<()> {
+/// Turn what the owner pasted into the callback URL: the whole address from the browser, its
+/// query (`code=...&state=...`), or the bare code. A pasted address must carry the state of
+/// this login, so a link from an older attempt is not taken for this one.
+pub fn pasted_callback(pasted: &str, redirect: &str, state: &str) -> Result<String> {
+    let pasted = pasted.trim();
+    if pasted.is_empty() {
+        bail!("nothing was pasted");
+    }
+    let url = if pasted.starts_with("http://") || pasted.starts_with("https://") {
+        Url::parse(pasted).context("what was pasted is not an address")?
+    } else if pasted.contains('=') {
+        Url::parse(&format!("{redirect}?{}", pasted.trim_start_matches('?')))
+            .context("what was pasted is not an address's query")?
+    } else if pasted.chars().any(char::is_whitespace) {
+        bail!("paste the address the browser ended on, or the code it shows");
+    } else {
+        let mut url = Url::parse(redirect)?;
+        url.query_pairs_mut()
+            .append_pair("code", pasted)
+            .append_pair("state", state);
+        url
+    };
+    let param = |k: &str| {
+        url.query_pairs()
+            .find(|(name, _)| name == k)
+            .map(|(_, v)| v.into_owned())
+    };
+    if let Some(error) = param("error") {
+        let about = param("error_description")
+            .map(|d| format!(": {d}"))
+            .unwrap_or_default();
+        bail!("authorization failed: {error}{about}");
+    }
+    if param("code").is_none() {
+        bail!(
+            "the address has no code in it; paste the one the browser ended on after you signed in"
+        );
+    }
+    if param("state").as_deref() != Some(state) {
+        bail!("this address comes from another login attempt; use the link printed above");
+    }
+    Ok(url.into())
+}
+
+async fn read_pasted(redirect: &str, state: &str) -> Result<String> {
+    use tokio::io::AsyncBufReadExt;
+    let p = crate::ui::out();
+    println!(
+        "After you sign in, the browser goes to {} and shows an error page: that is expected.\nCopy the whole address from its address bar and paste it here, then press Enter:",
+        p.cyan(redirect)
+    );
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    loop {
+        let line = tokio::time::timeout(LOGIN_TIMEOUT, lines.next_line())
+            .await
+            .map_err(|_| anyhow!("login timed out"))??
+            .ok_or_else(|| anyhow!("no address was pasted"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match pasted_callback(&line, redirect, state) {
+            Ok(url) => return Ok(url),
+            Err(e) if e.to_string().starts_with("authorization failed") => return Err(e),
+            Err(e) => println!("{e}. Try again:"),
+        }
+    }
+}
+
+fn print_url(url: &str) -> Result<()> {
+    let parsed = Url::parse(url)?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        bail!(
+            "refusing an authorization URL with scheme {}",
+            parsed.scheme()
+        );
+    }
+    println!(
+        "\nOpen this URL in a browser on any device to log in:\n\n  {}\n",
+        crate::ui::out().cyan(url)
+    );
+    Ok(())
+}
+
+pub async fn login(config: &Config, store: &SecretStore, name: &str, paste: bool) -> Result<()> {
     let server = config.server(name)?;
     let (Auth::OAuth { client_id, scope }, Endpoint::Http(url)) = (&server.auth, &server.endpoint)
     else {
@@ -156,14 +242,20 @@ pub async fn login(config: &Config, store: &SecretStore, name: &str) -> Result<(
         request = request.with_scopes(scope.split_whitespace());
     }
 
-    let listener = TcpListener::bind(("127.0.0.1", config.login_port))
-        .await
-        .with_context(|| {
-            format!(
-                "cannot listen on 127.0.0.1:{} for the login redirect",
-                config.login_port
-            )
-        })?;
+    let listener = if paste {
+        None
+    } else {
+        Some(
+            TcpListener::bind(("127.0.0.1", config.login_port))
+                .await
+                .with_context(|| {
+                    format!(
+                        "cannot listen on 127.0.0.1:{} for the login redirect (with --paste the hub does not need to)",
+                        config.login_port
+                    )
+                })?,
+        )
+    };
     oauth
         .start_authorization(request)
         .await
@@ -174,8 +266,16 @@ pub async fn login(config: &Config, store: &SecretStore, name: &str) -> Result<(
         .find(|(k, _)| k == "state")
         .map(|(_, v)| v.into_owned())
         .context("authorization URL has no state parameter")?;
-    open_browser(&auth_url)?;
-    let callback = wait_for_callback(listener, config.login_port, state).await?;
+    let callback = match listener {
+        Some(listener) => {
+            open_browser(&auth_url)?;
+            wait_for_callback(listener, config.login_port, state).await?
+        }
+        None => {
+            print_url(&auth_url)?;
+            read_pasted(&redirect, &state).await?
+        }
+    };
     oauth
         .handle_callback_url(&callback)
         .await
@@ -192,4 +292,43 @@ pub async fn login(config: &Config, store: &SecretStore, name: &str) -> Result<(
         tools.len()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pasted_callback;
+
+    const REDIRECT: &str = "http://127.0.0.1:3051/callback";
+
+    #[test]
+    fn takes_what_the_owner_pastes() {
+        let full = "http://127.0.0.1:3051/callback?code=abc&state=s1";
+        assert_eq!(pasted_callback(full, REDIRECT, "s1").unwrap(), full);
+        assert_eq!(
+            pasted_callback("  code=abc&state=s1\n", REDIRECT, "s1").unwrap(),
+            full
+        );
+        assert_eq!(
+            pasted_callback("?code=abc&state=s1", REDIRECT, "s1").unwrap(),
+            full
+        );
+        assert_eq!(pasted_callback("abc", REDIRECT, "s1").unwrap(), full);
+        let iss = "http://127.0.0.1:3051/callback?code=abc&state=s1&iss=https%3A%2F%2Fa.example";
+        assert_eq!(pasted_callback(iss, REDIRECT, "s1").unwrap(), iss);
+
+        let err = |p: &str| pasted_callback(p, REDIRECT, "s1").unwrap_err().to_string();
+        assert!(
+            err("http://127.0.0.1:3051/callback?code=abc&state=old")
+                .contains("another login attempt")
+        );
+        assert!(err("http://127.0.0.1:3051/callback?state=s1").contains("no code"));
+        assert!(
+            err(
+                "http://127.0.0.1:3051/callback?error=access_denied&error_description=nope&state=s1"
+            )
+            .contains("authorization failed: access_denied: nope")
+        );
+        assert!(err("").contains("nothing"));
+        assert!(err("two words").contains("paste the address"));
+    }
 }

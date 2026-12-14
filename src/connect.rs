@@ -100,11 +100,16 @@ fn working_folder() -> Option<String> {
     Some(crate::hub::encode_folder(dir.as_os_str().as_bytes()))
 }
 
-/// The HTTP headers an agent has to send to the hub: the token, and the servers to `skip`.
+/// The HTTP headers an agent has to send to the hub: the token, the servers to `skip`, and
+/// whether it wants tool search (when [`crate::search::ENV`] is set).
 pub async fn headers(store: &SecretStore, skip: &[String]) -> Result<Vec<(&'static str, String)>> {
     let mut headers = vec![("Authorization", format!("Bearer {}", token(store).await?))];
     if !skip.is_empty() {
         headers.push((SKIP_HEADER, skip.join(",")));
+    }
+    let search = std::env::var(crate::search::ENV).unwrap_or_default();
+    if !matches!(search.trim(), "" | "0" | "false" | "no" | "off") {
+        headers.push((crate::search::HEADER, "1".into()));
     }
     Ok(headers)
 }

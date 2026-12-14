@@ -45,6 +45,10 @@ const COMMANDS: &[(&str, &[(&str, &str)])] = &[
                 "login <server>",
                 "log in to an OAuth server (opens your browser)",
             ),
+            (
+                "login <server> --paste",
+                "log in from a browser on another device, pasting back where it lands",
+            ),
             ("logout <server>", "delete stored credentials for a server"),
             (
                 "set-token <server>",
@@ -667,6 +671,13 @@ async fn logout(config: Config, store: SecretStore, name: &str) -> Result<()> {
 async fn run(args: &[String]) -> Result<ExitCode> {
     let store = SecretStore::from_env()?;
     let arg = args.get(1).map(String::as_str);
+    if let [cmd, name, flag] = args
+        && cmd == "login"
+        && flag == "--paste"
+    {
+        login(&load_config()?, &store, name, true).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let [cmd, name, var] = args
         && cmd == "set-token"
     {
@@ -687,7 +698,7 @@ async fn run(args: &[String]) -> Result<ExitCode> {
     }
     match (args.first().map(String::as_str), arg) {
         (Some("serve"), None) => serve(load_config()?, store).await?,
-        (Some("login"), Some(name)) => login(&load_config()?, &store, name).await?,
+        (Some("login"), Some(name)) => login(&load_config()?, &store, name, false).await?,
         (Some("logout"), Some(name)) => logout(load_config()?, store, name).await?,
         (Some("set-token"), Some(name)) => set_token(load_config()?, store, name, None).await?,
         (Some("status"), None | Some("--json")) => {

@@ -10,6 +10,7 @@ pub mod hub;
 pub mod login;
 pub mod oauth;
 pub mod results;
+pub mod search;
 pub mod secrets;
 pub mod skill;
 pub mod stats;

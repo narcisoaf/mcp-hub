@@ -2194,3 +2194,54 @@ async fn says_how_to_sign_in_again() {
     let servers = http::status(port, TOKEN).await.unwrap().unwrap();
     assert_eq!(servers[0].auth, None);
 }
+
+/// An agent that asks for tool search gets the hub's two tools and those to load up front;
+/// it finds the others by what they do and calls them through the hub.
+#[tokio::test]
+async fn finds_and_calls_tools_for_agents_that_search() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let fake = Fake {
+        kinds: true,
+        ..Fake::default()
+    };
+    let always = json!({"alwaysLoad": ["echo"]});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake, always, Timings::default(), &store).await;
+    let headers = [(
+        hyper::header::HeaderName::from_static(mcp_hub::search::HEADER),
+        hyper::header::HeaderValue::from_static("1"),
+    )];
+    let transport = StreamableHttpClientTransport::from_config(
+        StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{port}/mcp"))
+            .auth_header(TOKEN)
+            .custom_headers(headers.into_iter().collect()),
+    );
+    let client = mcp_hub::upstream::client_info()
+        .serve(transport)
+        .await
+        .unwrap();
+    let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
+    assert!(instructions.contains("hub__tool_search"), "{instructions}");
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(names, ["fake__echo", "hub__tool_search", "hub__tool_call"]);
+
+    let (text, error) = call_text(&client, "hub__tool_search", json!({"query": "lookup"})).await;
+    assert!(!error, "{text}");
+    let found: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(found["tools"][0]["name"], "fake__lookup");
+    assert!(found["tools"][0]["inputSchema"]["properties"]["q"].is_object());
+
+    let call = json!({"name": "mcp__hub__fake__echo", "arguments": {"a": 1}});
+    let (text, error) = call_text(&client, "hub__tool_call", call).await;
+    assert_eq!((text.as_str(), error), (r#"echo:{"a":1}"#, false));
+    let (text, error) = call_text(&client, "hub__tool_call", json!({"name": "nope__x"})).await;
+    assert!(
+        error && text.contains("no tool is named \"nope__x\""),
+        "{text}"
+    );
+    let (text, error) = call_text(&client, "hub__tool_call", json!({})).await;
+    assert!(error && text.contains("takes the tool's"), "{text}");
+    client.cancel().await.unwrap();
+}
