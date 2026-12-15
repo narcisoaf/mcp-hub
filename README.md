@@ -490,7 +490,12 @@ A tool result goes into the agent's context whole. The hub can trim that:
   from the file (JSON is written indented, so `jq`, `grep` or a range of lines
   work). The files are in `~/.local/state/mcp-hub/results/`, readable by you
   alone, and deleted after an hour. Agents have such limits of their own, but
-  higher ones: Claude Code does the same past about 25,000 tokens.
+  higher ones: Claude Code does the same past about 25,000 tokens. A tool with
+  an output schema must answer with structured content, and clients turn down a
+  success without it ("has an output schema but did not return structured
+  content"). So its kept result goes to the agent as an error, with a line saying
+  why. The same goes for any result of such a tool that comes without structured
+  content: one a hub further up kept in a file, or one its server left out.
 - **`compactResults`** (off by default): drops fields that say nothing (`null`,
   `""`, `[]`, `{}`) from JSON results. Some servers return every field of every
   record, set or not; for those it saves up to a third. A server whose agents

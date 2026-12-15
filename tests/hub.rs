@@ -51,6 +51,9 @@ struct Fake {
     /// read-only), "strict" (turns down calls without "q" as invalid params) and "picky"
     /// (turns them down with a validation error as its result).
     kinds: bool,
+    /// Also list "rows" and "plain" with an output schema, as GitHub's server lists some of
+    /// its tools ("plain" answers with text alone all the same).
+    typed: bool,
     /// Turn down (401) requests without this bearer token, if set.
     bearer: Option<Arc<std::sync::Mutex<String>>>,
 }
@@ -183,6 +186,14 @@ impl ServerHandler for Fake {
                     "properties": {"q": {"type": "string"}}, "required": ["q"]}}),
             ];
             tools.extend(more.map(|t| serde_json::from_value(t).unwrap()));
+        }
+        if self.typed {
+            let typed = ["rows", "plain"].map(|name| {
+                let tool = json!({"name": name, "inputSchema": {"type": "object"},
+                    "outputSchema": {"type": "object"}});
+                serde_json::from_value(tool).unwrap()
+            });
+            tools.extend(typed);
         }
         if self.wordy {
             let wordy = json!({
@@ -1061,11 +1072,18 @@ async fn cuts_long_descriptions() {
 #[tokio::test]
 async fn shrinks_results() {
     let fake = format!("http://127.0.0.1:{}/mcp", start_fake(Fake::default()).await);
+    let typed = Fake {
+        typed: true,
+        ..Fake::default()
+    };
+    let typed = format!("http://127.0.0.1:{}/mcp", start_fake(typed).await);
     let config = parse_config(
         &json!({"servers": {
             "big": {"url": fake, "maxResult": 5000},
             "lean": {"url": fake, "compactResults": true},
             "raw": {"url": fake, "maxResult": 0},
+            "typed": {"url": typed, "maxResult": 5000},
+            "typedraw": {"url": typed, "maxResult": 0},
         }})
         .to_string(),
     )
@@ -1123,6 +1141,37 @@ async fn shrinks_results() {
     let kept: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(kept, raw.structured_content.unwrap());
+    assert_ne!(big.is_error, Some(true), "no output schema: kept a success");
+
+    // A tool with an output schema: a kept result goes as an error, which clients take without
+    // structured content; so does a result its server gave none. A whole one stays a success.
+    let typed = call("typed__rows").await.unwrap();
+    let note = &typed.content[0].as_text().unwrap().text;
+    assert!(
+        typed.is_error == Some(true) && note.contains("typed-rows") && typed.content.len() == 2,
+        "{typed:?}"
+    );
+    let plain = call("typedraw__plain").await.unwrap();
+    assert!(
+        plain.is_error == Some(true)
+            && plain.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .starts_with("plain:")
+            && plain.content[1]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("only because"),
+        "{plain:?}"
+    );
+    let whole = call("typedraw__rows").await.unwrap();
+    assert!(
+        whole.is_error != Some(true)
+            && whole.structured_content.is_some()
+            && whole.content.len() == 1
+    );
 
     let lean = call("lean__rows").await.unwrap();
     let text = &lean.content[0].as_text().unwrap().text;

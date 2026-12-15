@@ -808,6 +808,19 @@ fn without_server_info(meta: &mut Option<rmcp::model::MetaObject>) {
     }
 }
 
+/// A result of a tool with an output schema that has no structured content: one the hub kept
+/// in a file (`maxResult`, here or in a hub further up), or one the server left it out of.
+/// MCP clients turn such a success down whole ("has an output schema but did not return
+/// structured content", Claude Code), so the agent would never read the note on where the
+/// result is. As an error, which needs no structured content, it gets through as it is.
+fn unshaped(result: &mut CallToolResult) {
+    result.is_error = Some(true);
+    result.content.push(ContentBlock::text(
+        "[mcp-hub: passed on as an error only because this tool promises structured content \
+         and this result has none; the text above is the result.]",
+    ));
+}
+
 /// Something the hub itself has to tell the agent about a call: a tool error, which the
 /// agent reads, rather than a protocol error.
 fn note(text: String) -> CallToolResponse {
@@ -1167,6 +1180,17 @@ impl Hub {
         tools.is_some_and(|tools| tools.iter().any(|t| t.name == hub_name))
     }
 
+    /// Whether `hub_name`, as listed, declares an output schema: then its successful results
+    /// must carry structured content.
+    async fn promises_structure(&self, upstream: &Upstream, hub_name: &str) -> bool {
+        let tools = upstream.tools().await;
+        tools.is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|t| t.name == hub_name && t.output_schema.is_some())
+        })
+    }
+
     /// For a call to `hub_name` the server turned down for its arguments: the arguments the
     /// tool takes, as agents are shown it.
     async fn accepted(&self, upstream: &Upstream, hub_name: &str) -> Option<String> {
@@ -1498,6 +1522,14 @@ impl ServerHandler for Hub {
                         Some(true) => "tool_error",
                         _ => "ok",
                     };
+                    // Called by its own name, the tool's output schema is the agent's to check.
+                    if via.is_none()
+                        && result.structured_content.is_none()
+                        && result.is_error != Some(true)
+                        && self.promises_structure(upstream, &full_name).await
+                    {
+                        unshaped(&mut result);
+                    }
                     (outcome, None, Ok(CallToolResponse::Complete(result)))
                 }
                 Ok(CallToolResponse::InputRequired(_)) if client.asks.is_none() => {
