@@ -40,7 +40,7 @@ struct Fake {
     list_delay: Duration,
     /// Also list "wordy", a tool that says far too much about itself.
     wordy: bool,
-    /// Also list tools that take the agent's folder as `cwd`, as Ultrapaint's relay does.
+    /// Also list tools that take the agent's folder as `cwd`, as a project's local relay might.
     folder: bool,
     /// Serve one skill, "demo" (the MCP Skills extension).
     skills: bool,
@@ -1879,7 +1879,7 @@ async fn lets_through_only_the_listed_tools_with_fixed_arguments() {
     };
     let settings = json!({
         "tools": ["search_products", "echo", "gone"],
-        "fixedArgs": {"search_products": {"agentInfo": "ARC", "userIntent": null}},
+        "fixedArgs": {"search_products": {"agentInfo": "my-hub", "userIntent": null}},
     });
     let (port, _shutdown, _serving) =
         serve_fake_with(fake, settings, Timings::default(), &store).await;
@@ -1905,9 +1905,12 @@ async fn lets_through_only_the_listed_tools_with_fixed_arguments() {
     assert!(!error);
     let got: serde_json::Value =
         serde_json::from_str(text.strip_prefix("search_products:").unwrap()).unwrap();
-    assert_eq!(got, json!({"query": "usb-c hub", "agentInfo": "ARC"}));
+    assert_eq!(got, json!({"query": "usb-c hub", "agentInfo": "my-hub"}));
     let (text, _) = call_text(&client, "fake__search_products", json!({"query": "x"})).await;
-    assert_eq!(text, r#"search_products:{"query":"x","agentInfo":"ARC"}"#);
+    assert_eq!(
+        text,
+        r#"search_products:{"query":"x","agentInfo":"my-hub"}"#
+    );
 
     // A tool off the list cannot be called, even by an agent that guesses its name.
     for tool in ["fake__tricky", "fake__fail"] {

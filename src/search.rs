@@ -255,10 +255,10 @@ mod tests {
 
     fn tools() -> Vec<Tool> {
         vec![
-            tool("pepper__add_note", "Add a note to the owner's notes"),
-            tool("pepper__search_notes", "Search the notes"),
+            tool("notes__add_note", "Add a note to the owner's notes"),
+            tool("notes__search_notes", "Search the notes"),
             tool("sentry__create_issue", "Create an issue note in Sentry"),
-            tool("friday__dns_block", "Block a domain in AdGuard"),
+            tool("network__dns_block", "Block a domain in AdGuard"),
         ]
     }
 
@@ -283,27 +283,24 @@ mod tests {
         assert_eq!(
             names(&found),
             [
-                "pepper__add_note",
-                "pepper__search_notes",
+                "notes__add_note",
+                "notes__search_notes",
                 "sentry__create_issue"
             ]
         );
         let found = search(
             &tools,
-            Some(&args(json!({"query": "mcp__hub__friday__dns_block"}))),
+            Some(&args(json!({"query": "mcp__hub__network__dns_block"}))),
         );
-        assert_eq!(names(&found), ["friday__dns_block"]);
+        assert_eq!(names(&found), ["network__dns_block"]);
         let found = search(&tools, Some(&args(json!({"query": "add_note"}))));
-        assert_eq!(names(&found)[0], "pepper__add_note");
-        let found = search(
-            &tools,
-            Some(&args(json!({"query": "", "server": "pepper"}))),
-        );
-        assert_eq!(names(&found), ["pepper__add_note", "pepper__search_notes"]);
+        assert_eq!(names(&found)[0], "notes__add_note");
+        let found = search(&tools, Some(&args(json!({"query": "", "server": "notes"}))));
+        assert_eq!(names(&found), ["notes__add_note", "notes__search_notes"]);
         let found = search(&tools, Some(&args(json!({"query": "note", "limit": 1}))));
         assert!(found.contains("\"moreMatches\":2"), "{found}");
         let none = search(&tools, Some(&args(json!({"query": "weather"}))));
-        assert!(none.contains("No tool matches") && none.contains("pepper, sentry, friday"));
+        assert!(none.contains("No tool matches") && none.contains("notes, sentry, network"));
         assert!(search(&tools, None).starts_with("Give some words"));
     }
 
@@ -323,16 +320,16 @@ mod tests {
         let knows = |name: &str| name == CALL || tools.iter().any(|t| t.name == name);
         let call = |v| unwrap_call(Some(&args(v)), knows);
         let (name, given) =
-            call(json!({"name": "mcp__hub__pepper__add_note", "arguments": {"q": "x"}})).unwrap();
-        assert_eq!(name, "pepper__add_note");
+            call(json!({"name": "mcp__hub__notes__add_note", "arguments": {"q": "x"}})).unwrap();
+        assert_eq!(name, "notes__add_note");
         assert_eq!(given.unwrap()["q"], "x");
         let (_, given) =
-            call(json!({"name": "pepper__add_note", "arguments": "{\"q\":1}"})).unwrap();
+            call(json!({"name": "notes__add_note", "arguments": "{\"q\":1}"})).unwrap();
         assert_eq!(given.unwrap()["q"], 1);
-        assert_eq!(call(json!({"name": "pepper__add_note"})).unwrap().1, None);
+        assert_eq!(call(json!({"name": "notes__add_note"})).unwrap().1, None);
         assert!(call(json!({})).unwrap_err().contains("takes the tool's"));
         assert!(call(json!({"name": CALL})).unwrap_err().contains("itself"));
-        assert!(call(json!({"name": "pepper__add_note", "arguments": 3})).is_err());
+        assert!(call(json!({"name": "notes__add_note", "arguments": 3})).is_err());
         assert!(asked(
             &[(HEADER.parse().unwrap(), "1".parse().unwrap())]
                 .into_iter()

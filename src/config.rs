@@ -857,9 +857,9 @@ mod tests {
     #[test]
     fn activity() {
         assert_eq!(parse_config("{}").unwrap().activity, None);
-        let on = parse_config(r#"{"activity":{"dir":"/var/lib/arc/activity/mcp-hub"}}"#);
+        let on = parse_config(r#"{"activity":{"dir":"/var/lib/activity/mcp-hub"}}"#);
         let dir = on.unwrap().activity.unwrap();
-        assert_eq!(dir, PathBuf::from("/var/lib/arc/activity/mcp-hub"));
+        assert_eq!(dir, PathBuf::from("/var/lib/activity/mcp-hub"));
         assert!(parse_config(r#"{"activity":{"dir":"relative"}}"#).is_err());
         assert!(parse_config(r#"{"activity":{"dir":"/x","other":1}}"#).is_err());
         assert!(parse_config(r#"{"activity":{}}"#).is_err());
@@ -1152,7 +1152,7 @@ mod tests {
         let c = parse_config(
             r#"{"servers":{
                 "shop":{"url":"https://shop/","tools":["search_products"],
-                    "fixedArgs":{"search_products":{"agentInfo":"ARC","userIntent":null}}},
+                    "fixedArgs":{"search_products":{"agentInfo":"my-hub","userIntent":null}}},
                 "gh":{"url":"https://gh/","bearerFile":"/etc/gh/token"},
                 "local":{"command":"x","envFiles":{"GITHUB_TOKEN":"/etc/gh/token"}},
                 "all":{"url":"https://all/"}
@@ -1165,7 +1165,7 @@ mod tests {
         assert!(shop.allows("search_products") && !shop.allows("buy"));
         assert!(all.allows("anything") && all.tools.is_none() && all.fixed_args.is_empty());
         let fixed = &shop.fixed_args["search_products"];
-        assert_eq!(fixed["agentInfo"], "ARC");
+        assert_eq!(fixed["agentInfo"], "my-hub");
         assert!(fixed["userIntent"].is_null());
         assert_eq!(gh.auth, Auth::BearerFile("/etc/gh/token".into()));
         let Endpoint::Stdio(stdio) = &local.endpoint else {

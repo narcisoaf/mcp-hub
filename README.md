@@ -286,8 +286,8 @@ out of the agents' configs.
   as in step 2; Codex passes a stdio server only the variables listed in its
   entry, so add `env_vars = ["T3CODE_THREAD_ID"]` to `[mcp_servers.hub]`.
 - `folderArgument`: optional, the name of a parameter in which this server's
-  tools take the folder the agent works in, as `"folderArgument": "cwd"` for
-  `ultrapaint mcp`. MCP's roots, the protocol's old way to say it, are
+  tools take the folder the agent works in, as `"folderArgument": "cwd"` for a
+  server whose tools work on the agent's project. MCP's roots, the protocol's old way to say it, are
   deprecated since 2026-07-28 in favour of a tool parameter, and a server the
   hub starts once for all agents cannot see their folders. With this the hub
   fills the parameter in itself, from the working directory of the agent's
@@ -315,7 +315,7 @@ out of the agents' configs.
   through. It does not limit the server's skills: give it `"skills": false` for
   that. `alwaysLoad` and `fixedArgs` may only name listed tools.
 - `fixedArgs`: optional, by tool (its own name), arguments the hub sets on every
-  call: `"fixedArgs": {"search_products": {"agentInfo": "ARC", "userIntent": null}}`.
+  call: `"fixedArgs": {"search_products": {"agentInfo": "my-hub", "userIntent": null}}`.
   Each is taken out of the tool's input schema (and its `required`), so agents
   neither see nor fill it, and whatever an agent sends for it is replaced. A
   value may be any JSON; `null` means the argument is removed from every call
@@ -388,8 +388,8 @@ version each server speaks.
   those are is remembered, also across restarts (with their saved tool lists),
   so that is asked once; it is asked again if connecting the old way fails.
   Connecting the old way, the hub still offers 2026-07-28, and some servers take
-  it: Ultrapaint's relay, which cannot answer `server/discover` before it knows
-  its project, then speaks 2026-07-28 in every request.
+  it: a relay that cannot answer `server/discover` before it knows its
+  project, for one, then speaks 2026-07-28 in every request.
 - **Agents.** Each picks its version. Claude Code (2.1.331) speaks 2026-07-28,
   Codex (0.172) 2025-06-18. `mcp-hub connect` sends the HTTP headers that
   2026-07-28 asks of a client (`MCP-Protocol-Version`, `Mcp-Method`,
@@ -399,7 +399,7 @@ version each server speaks.
   model, or its folders. The agent gets them, then calls the tool again with the
   answers. Between an agent and a server that both speak 2026-07-28, the hub
   passes that on, and tells the server what the agent says it can do
-  (`elicitation`, `sampling`, `roots`). Ultrapaint's `ask_user` works this way:
+  (`elicitation`, `sampling`, `roots`). A tool that asks the user works this way:
   Claude Code shows its questions as a form. Agents of older versions cannot be
   asked through the hub. Their way, a request from the server to the agent,
   needs a session, which the hub does not keep. So the server hears that the
@@ -434,7 +434,7 @@ own, and one of its own.
   30 skills of the servers this was built against take about 6,900 characters
   (about 1,700 tokens):
   - Cloudflare: 24 skills, about 5,800 characters
-  - friday: 5 skills
+  - another server: 5 skills
   - the hub's own skill
 
   Claude Code's `/skills` puts each at 30 to 160 tokens. In a test of these 30
@@ -774,7 +774,7 @@ page to read, in the activity record's format: two files in a folder you name
 in the config:
 
 ```json
-"activity": {"dir": "/var/lib/arc/activity/mcp-hub"}
+"activity": {"dir": "/var/lib/activity/mcp-hub"}
 ```
 
 It is off without that key. The folder must exist and be writable by the

@@ -246,7 +246,7 @@ fn lifecycle(legacy: bool) -> ClientLifecycleMode {
 }
 
 /// What the hub says of itself to a server. Connecting the old way, it offers 2026-07-28 all
-/// the same, as rmcp does: a server that takes it, as Ultrapaint's relay does, then speaks it
+/// the same, as rmcp does: a server that takes it (a relay that needs its project first, say) then speaks it
 /// in every request, and one that does not answers with a version of its own.
 pub fn client_info() -> ClientConfig {
     ClientConfig::new(

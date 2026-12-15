@@ -38,7 +38,7 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// The copy of ARC's examples parses into the types the tests check the hub's files against.
+/// The format's shared examples parse into the types the tests check the hub's files against.
 #[test]
 fn the_examples_fit() {
     let ex = format::examples();
@@ -69,7 +69,7 @@ async fn calls_in_flight_and_finished() {
     assert_eq!(first.controls, ["restart"]);
 
     let call = activity.call(
-        "edith",
+        "web",
         "search",
         Some("claude-code/2.1 (cli)"),
         Some("a1b2c3d4"),
@@ -81,27 +81,27 @@ async fn calls_in_flight_and_finished() {
     check_now(&now);
     let item = &now["current"][0];
     assert_eq!(item["kind"], "call");
-    assert_eq!(item["title"], "edith__search");
+    assert_eq!(item["title"], "web__search");
     assert_eq!(item["by"], "agent:claude-code");
     assert_eq!(now["extra"]["sessionsActive"], 1);
     assert_eq!(now["extra"]["callsInFlight"], 1);
     let id = item["id"].as_str().unwrap().to_owned();
 
-    let fields = json!({"server": "edith", "tool": "search", "session": "a1b2c3d4", "ms": 812,
+    let fields = json!({"server": "web", "tool": "search", "session": "a1b2c3d4", "ms": 812,
                         "outcome": "ok", "text": 1840, "structured": 0, "cut": null});
     call.end(&fields, false);
     // An error, and one the agent went away from.
-    let failed = activity.call("legion", "click", Some("codex/1"), None);
+    let failed = activity.call("browser", "click", Some("codex/1"), None);
     failed.end(
         &json!({"ms": 3, "outcome": "rpc_error", "error": "code -32602"}),
         false,
     );
-    let tool_error = activity.call("legion", "type", None, None);
+    let tool_error = activity.call("browser", "type", None, None);
     tool_error.end(&json!({"ms": 5, "outcome": "tool_error"}), false);
     let asked = activity.call("t3code", "start", None, None);
     asked.end(&json!({"ms": 9, "outcome": "input_required"}), false);
-    drop(activity.call("edith", "crawl", Some("claude-code/2.1"), None));
-    let cancelled = activity.call("edith", "read", None, None);
+    drop(activity.call("web", "crawl", Some("claude-code/2.1"), None));
+    let cancelled = activity.call("web", "read", None, None);
     cancelled.end(
         &json!({"ms": 50, "outcome": "failed", "error": "cancelled by the client"}),
         true,
@@ -124,7 +124,7 @@ async fn calls_in_flight_and_finished() {
     assert_eq!(ok["error"], Value::Null);
     assert_eq!(
         ok["extra"],
-        json!({"server": "edith", "tool": "search", "client": "claude-code/2.1 (cli)",
+        json!({"server": "web", "tool": "search", "client": "claude-code/2.1 (cli)",
                "hubOutcome": "ok", "ms": 812, "text": 1840, "structured": 0})
     );
     assert_eq!(lines[1]["error"], "code -32602");
@@ -144,7 +144,7 @@ async fn calls_in_flight_and_finished() {
     let last = now_typed.last.unwrap();
     assert_eq!(
         (last.outcome.as_str(), last.summary.as_deref()),
-        ("cancelled", Some("edith__read, 50 ms"))
+        ("cancelled", Some("web__read, 50 ms"))
     );
     assert!(
         !std::fs::read_to_string(dir.join("now.json"))
@@ -184,12 +184,12 @@ async fn server_events() {
     let activity = Activity::open(&dir);
     activity.event(
         "connect",
-        &json!({"server": "edith", "pid": 42, "ms": 300, "protocol": "2025-11-25"}),
+        &json!({"server": "web", "pid": 42, "ms": 300, "protocol": "2025-11-25"}),
     );
-    activity.event("tools", &json!({"server": "edith", "tools": 5}));
+    activity.event("tools", &json!({"server": "web", "tools": 5}));
     activity.event(
         "stop",
-        &json!({"server": "edith", "why": "exited", "upSeconds": 60}),
+        &json!({"server": "web", "why": "exited", "upSeconds": 60}),
     );
     activity.event(
         "fail",
@@ -197,7 +197,7 @@ async fn server_events() {
     );
     activity.event(
         "connect",
-        &json!({"server": "legion", "agent": "123.456.abcdef", "ms": 10}),
+        &json!({"server": "browser", "agent": "123.456.abcdef", "ms": 10}),
     );
     activity.event("call", &json!({"server": "x"}));
     let lines = format::history(&dir);
@@ -214,7 +214,7 @@ async fn server_events() {
     assert_eq!(outcomes, ["ok", "stopped", "failed", "ok"]);
     assert_eq!(
         lines[0]["extra"],
-        json!({"server": "edith", "event": "connect", "ms": 300, "pid": 42, "protocol": "2025-11-25"})
+        json!({"server": "web", "event": "connect", "ms": 300, "pid": 42, "protocol": "2025-11-25"})
     );
     assert_eq!(lines[1]["extra"]["why"], "exited");
     assert_eq!(lines[2]["error"], "nothing listens on 127.0.0.1:9");

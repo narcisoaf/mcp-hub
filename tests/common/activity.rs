@@ -1,9 +1,8 @@
 //! The activity record's format, as the other programs that read and write it have it.
 //!
-//! `tests/fixtures/activity-examples.json` is a copy of ARC's shared examples
-//! (`internal/activity/testdata/examples.json` in the ARC repository, which its Go package and
-//! HUD's zod schema both parse). The types below follow ARC's Go types field for field; every
-//! file the hub writes must parse into them and have exactly the fields the examples have.
+//! `tests/fixtures/activity-examples.json` holds the format's examples, the same ones the other
+//! readers and writers of the record parse. The types below follow the format field for field;
+//! every file the hub writes must parse into them and have exactly the fields the examples have.
 
 #![allow(dead_code)]
 

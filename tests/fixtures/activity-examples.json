@@ -1,9 +1,9 @@
 {
-  "_": "The activity record's examples (plans/2026-12-11-monitoring-report.md). Parsed by internal/activity's tests and by @naf-tools/hud-api's: both must accept every one and write the same fields.",
+  "_": "The activity record's examples. Every reader and writer of the record must accept every one and write the same fields.",
   "now": [
     {
       "v": 1,
-      "writer": "edith-collect",
+      "writer": "collector",
       "updated": "2026-12-11T14:02:07Z",
       "state": "running",
       "since": "2026-12-11T14:00:03Z",
@@ -20,7 +20,7 @@
     },
     {
       "v": 1,
-      "writer": "legion-live",
+      "writer": "live-view",
       "updated": "2026-12-11T14:02:07Z",
       "state": "asleep",
       "since": "2026-12-11T13:40:00Z",
@@ -42,10 +42,10 @@
       "error": "Refused: a payment", "parent": "session-9",
       "extra": { "tool": "click", "browser": "web", "tab": "web:1A2B3C4D", "url": "https://example.org/cart?step=2", "ms": 812 } },
     { "v": 1, "t": "2026-12-11T13:19:05Z", "kind": "scrape", "id": "s-77", "started": null, "ended": null,
-      "outcome": "blocked", "by": "edith", "counts": { "text": 1840 }, "error": "human check", "parent": null }
+      "outcome": "blocked", "by": "scraper", "counts": { "text": 1840 }, "error": "human check", "parent": null }
   ],
   "control": [
-    { "v": 1, "paused": true, "scope": "*", "stop": "run-812", "by": "hud:owner", "at": "2026-12-11T14:02:09Z" },
+    { "v": 1, "paused": true, "scope": "*", "stop": "run-812", "by": "dashboard:owner", "at": "2026-12-11T14:02:09Z" },
     { "v": 1, "paused": false, "scope": "shops/example.org", "by": "owner", "at": "2026-12-11T14:05:00Z" }
   ]
 }
