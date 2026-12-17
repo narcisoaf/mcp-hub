@@ -2247,6 +2247,39 @@ async fn says_how_to_sign_in_again() {
     assert_eq!(servers[0].auth, None);
 }
 
+/// A `searchOnly` server's tools are left out of every agent's list but those to load up
+/// front; the hub's two tools find and call them, and its instructions say so.
+#[tokio::test]
+async fn lists_a_search_only_servers_tools_through_search() {
+    let store = SecretStore::memory();
+    store.set(mcp_hub::TOKEN_KEY, TOKEN).await.unwrap();
+    let fake = Fake {
+        kinds: true,
+        ..Fake::default()
+    };
+    let settings = json!({"searchOnly": true, "alwaysLoad": ["echo"]});
+    let (port, _shutdown, _serving) =
+        serve_fake_with(fake, settings, Timings::default(), &store).await;
+    let client = modern_agent(port, store.clone()).await;
+    let instructions = client.peer_info().unwrap().instructions.clone().unwrap();
+    assert!(
+        instructions.contains("The tools of fake are not listed: find them with hub__tool_search"),
+        "{instructions}"
+    );
+    let tools = client.list_all_tools().await.unwrap();
+    let names: Vec<_> = tools.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(names, ["fake__echo", "hub__tool_search", "hub__tool_call"]);
+
+    let (text, error) = call_text(&client, "hub__tool_search", json!({"query": "lookup"})).await;
+    assert!(!error, "{text}");
+    let found: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(found["tools"][0]["name"], "fake__lookup");
+    let call = json!({"name": "fake__lookup", "arguments": {"q": "x"}});
+    let (text, error) = call_text(&client, "hub__tool_call", call).await;
+    assert_eq!((text.as_str(), error), (r#"lookup:{"q":"x"}"#, false));
+    client.cancel().await.unwrap();
+}
+
 /// An agent that asks for tool search gets the hub's two tools and those to load up front;
 /// it finds the others by what they do and calls them through the hub.
 #[tokio::test]

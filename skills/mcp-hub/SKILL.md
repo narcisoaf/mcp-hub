@@ -87,6 +87,8 @@ and "Local (stdio) servers":
 - `headers`, extra HTTP headers, whose values may take `${VAR}` from the
   hub's environment (as `env` values may)
 - `readOnly`, only the tools a server marks read-only
+- `searchOnly`, a server's tools left out of agents' lists, found and called
+  through `hub__tool_search` and `hub__tool_call`
 - `onlyInFolders` and `skipInFolders`, servers only for agents working in
   some folders, or not in them
 - `compactSchemas`, shorter tool definitions

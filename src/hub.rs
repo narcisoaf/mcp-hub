@@ -1060,8 +1060,26 @@ impl Hub {
                 crate::search::SEARCH,
                 crate::search::CALL
             ));
+        } else {
+            let unlisted = self.search_only_for(client);
+            if !unlisted.is_empty() {
+                text.push_str(&format!(
+                    "\nThe tools of {} are not listed: find them with {} and call them with {}.",
+                    unlisted.join(", "),
+                    crate::search::SEARCH,
+                    crate::search::CALL
+                ));
+            }
         }
         text
+    }
+
+    /// The servers `client` gets whose tools are not listed (`searchOnly`), when it has no
+    /// tool search of its own for all of them.
+    fn search_only_for(&self, client: &Client) -> Vec<&str> {
+        let upstreams = self.upstreams.iter().filter(|u| !client.skips(u));
+        let search_only = upstreams.filter(|u| u.server.search_only);
+        search_only.map(|u| u.name()).collect()
     }
 
     /// Every upstream's tools, from each one's cached list: see [`Upstream::tools`].
@@ -1070,15 +1088,29 @@ impl Hub {
     }
 
     /// The tools `client` gets, and their version (see [`Hub::tools_version`]). With tool
-    /// search, only the hub's own tools and those to load up front (`alwaysLoad`).
+    /// search, only the hub's own tools and those to load up front (`alwaysLoad`); without
+    /// it, every tool but those of `searchOnly` servers, which the hub's two tools reach.
     async fn tools_for(&self, client: &Client) -> (Vec<Tool>, String) {
         let (mut tools, version) = self.every_tool_for(client).await;
+        let up_front = |tool: &Tool| {
+            let meta = tool.meta.as_ref();
+            tool.name == DESCRIBE || meta.is_some_and(|m| m.0.contains_key(ALWAYS_LOAD_META))
+        };
+        let unlisted: Vec<String> = match client.search {
+            true => Vec::new(),
+            false => self
+                .search_only_for(client)
+                .iter()
+                .map(|name| format!("{name}{SEP}"))
+                .collect(),
+        };
         if client.search {
-            let up_front = |tool: &Tool| {
-                let meta = tool.meta.as_ref();
-                tool.name == DESCRIBE || meta.is_some_and(|m| m.0.contains_key(ALWAYS_LOAD_META))
-            };
             tools.retain(up_front);
+        } else if !unlisted.is_empty() {
+            let listed = |tool: &Tool| !unlisted.iter().any(|p| tool.name.starts_with(p.as_str()));
+            tools.retain(|tool| up_front(tool) || listed(tool));
+        }
+        if client.search || !unlisted.is_empty() {
             tools.push(crate::search::search_tool());
             tools.push(crate::search::call_tool());
         }

@@ -345,6 +345,12 @@ out of the agents' configs.
   read-only (`readOnlyHint`). The others are neither listed nor callable, as
   with `tools`; a tool the server does not mark either way is left out too.
   For a server whose reads you want everywhere and whose writes you do not.
+- `searchOnly`: optional, `true` to leave the server's tools out of what agents
+  list, while they stay callable: agents find them with `hub__tool_search` and
+  call them with `hub__tool_call` (see [Tool search](#tool-search)), which the
+  hub then lists, and its instructions name the server and say how. The tools
+  of `alwaysLoad` are still listed. For a server with many tools that few
+  sessions use: each session no longer carries their names, and nothing is lost.
 - `onlyInFolders`, `skipInFolders`: optional, lists of folders (absolute, or
   starting with `~/`). With `onlyInFolders`, only agents working in one of
   those folders or below get the server; with `skipInFolders`, agents working
@@ -717,6 +723,9 @@ It is up to each agent: set `MCP_HUB_TOOL_SEARCH=1` in the environment of its
 `[mcp_servers.hub]`; JSON configs: `"env": {"MCP_HUB_TOOL_SEARCH": "1"}`), or send
 the header `x-mcp-hub-tool-search: 1`. Calls through `hub__tool_call` are
 recorded under the tool they call; `mcp-hub stats` says how many came that way.
+
+To do this for some servers only, for every agent, give those servers
+`"searchOnly": true`: the other servers' tools are listed as before.
 
 ### When a call goes wrong
 

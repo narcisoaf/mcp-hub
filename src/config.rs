@@ -66,6 +66,9 @@ pub struct ServerConfig {
     pub headers: BTreeMap<String, String>,
     /// Only the tools the server marks read-only (`readOnlyHint`) are listed and callable.
     pub read_only: bool,
+    /// The server's tools are not listed (but those of `always_load`): agents find them with
+    /// `hub__tool_search` and call them with `hub__tool_call`, as with tool search.
+    pub search_only: bool,
     /// Agents get this server only when they work in one of these folders (or below).
     pub only_in_folders: Vec<PathBuf>,
     /// Agents that work in one of these folders (or below) do not get this server.
@@ -262,6 +265,7 @@ struct RawServer {
     tool_timeouts: Option<BTreeMap<String, u64>>,
     headers: Option<BTreeMap<String, String>>,
     read_only: Option<bool>,
+    search_only: Option<bool>,
     only_in_folders: Option<Vec<String>>,
     skip_in_folders: Option<Vec<String>>,
     compact_schemas: Option<bool>,
@@ -569,6 +573,7 @@ pub fn parse_config(text: &str) -> Result<Config> {
             tool_timeouts.insert(tool, secs.unwrap());
         }
         let read_only = s.read_only.take().unwrap_or(false);
+        let search_only = s.search_only.take().unwrap_or(false);
         let compact_schemas = s.compact_schemas.take();
         let compact_schemas = compact_schemas.or(raw.compact_schemas).unwrap_or(false);
         let only_in_folders = folders(&format!("{at}.onlyInFolders"), s.only_in_folders.take())?;
@@ -684,6 +689,7 @@ pub fn parse_config(text: &str) -> Result<Config> {
             tool_timeouts,
             headers,
             read_only,
+            search_only,
             only_in_folders,
             skip_in_folders,
             compact_schemas,
@@ -836,6 +842,15 @@ mod tests {
         assert!(c.servers[1].always_load.is_empty());
         let bad = r#"{"servers":{"a":{"url":"https://a/","alwaysLoad":["a b"]}}}"#;
         assert!(parse_config(bad).is_err());
+    }
+
+    #[test]
+    fn search_only() {
+        let c = parse_config(
+            r#"{"servers":{"a":{"url":"https://a/","searchOnly":true},"b":{"url":"https://b/"}}}"#,
+        )
+        .unwrap();
+        assert!(c.servers[0].search_only && !c.servers[1].search_only);
     }
 
     #[test]
